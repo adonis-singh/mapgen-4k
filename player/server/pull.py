@@ -16,7 +16,7 @@ async def process(client, response, config):
     lease = {"X-Lease": response.headers["X-Lease"]}
     levels = difficulties(response.headers["X-Levels"])
     title = clean(unquote(response.headers["X-Title"]))
-    if not title or not 1 <= len(levels) <= 3 or any(q < 1 or q > 30 for q in levels):
+    if not title or (isinstance(levels, list) and (not 1 <= len(levels) <= 3 or any(q < 1 or q > 30 for q in levels))):
         raise ValueError("Invalid job parameters")
     video = response.headers.get("X-Video", "")
     if video and youtube_id("https://youtu.be/" + video) != video:

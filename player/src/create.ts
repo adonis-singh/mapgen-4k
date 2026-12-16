@@ -52,15 +52,23 @@ export function mapMaker(available: () => boolean, install: (file: Blob, select:
   const target = input('targetQ')
   target.value = localStorage.getItem(targetsKey) ?? ''
   const output = $<HTMLSelectElement>('output')
-  const parts = () => target.value.trim().split(/\s*,\s*|\s+/)
+  const difficulty = form.elements.namedItem('difficulty') as RadioNodeList
+  const parts = () => difficulty.value === 'custom' ? target.value.trim().split(/\s*,\s*|\s+/) : []
   const submitLabel = $('makeNow').querySelector('span')!
   function updateLabel() {
     const count = parts().filter(Boolean).length
     submitLabel.textContent = output.value !== 'library' ? 'Make and download' : count > 1 ? 'Make ' + count + ' maps' : 'Make map'
   }
   target.oninput = () => { error.hidden = true; updateLabel() }
+  function chooseDifficulty(){
+    target.disabled = difficulty.value !== 'custom'
+    $('customLevels').hidden = target.disabled
+    error.hidden = true
+    updateLabel()
+  }
+  form.querySelectorAll('input[name=difficulty]').forEach(radio=>radio.addEventListener('change',chooseDifficulty))
   output.onchange = updateLabel
-  updateLabel()
+  chooseDifficulty()
   let selected: File | undefined,
     youtube = false,
     timer = 0,
@@ -178,7 +186,7 @@ export function mapMaker(available: () => boolean, install: (file: Blob, select:
       throw new Error('Choose up to three difficulties from 1 to 30.')
     if (HOSTED && levels.some(v => (v.split('.')[1]?.length ?? 0) > 3))
       throw new Error('Use up to three decimal places.')
-    const params = new URLSearchParams({ level: levels.map(Number).join(',') })
+    const params = new URLSearchParams({ level: difficulty.value === 'custom' ? levels.map(Number).join(',') : difficulty.value })
     const title = youtube ? '' : selected!.name.replace(/\.[^.]+$/, '')
     if (!youtube && !HOSTED) params.set('title', title)
     const body = youtube ? JSON.stringify({ url: url.value.trim() }) : selected
@@ -193,7 +201,7 @@ export function mapMaker(available: () => boolean, install: (file: Blob, select:
         signal: transfer.signal,
       })
       const job: Job = await response.json()
-      localStorage.setItem(targetsKey,levels.join(', '))
+      if (levels.length) localStorage.setItem(targetsKey,levels.join(', '))
       localStorage.setItem(outputKey,output.value)
       localStorage.setItem(storeKey, job.id)
       await check()

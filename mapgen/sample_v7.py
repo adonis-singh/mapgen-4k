@@ -116,15 +116,22 @@ class Sampler:
             self._rec_buf = torch.empty((group, c.decoder), device=dev, dtype=torch.float32)
 
     def _set_params(self, item_params):
+        if not isinstance(item_params, Sampling) and len(item_params) != self.group:
+            raise ValueError(f"Expected {self.group} Sampling items, got {len(item_params)}")
+        # These scalars, unlike the per-item tensors, are captured by CUDA
+        # graphs. Switching between voice and music must not reuse stale odds.
+        params = item_params if isinstance(item_params, Sampling) else item_params[0]
+        if (params.chord_bias, params.hold_bias, params.temperature, params.min_p, params.density_bias) != (
+            self.params.chord_bias, self.params.hold_bias, self.params.temperature, self.params.min_p, self.params.density_bias
+        ):
+            self.graphs.clear()
+        self.params = params
         if isinstance(item_params, Sampling):
-            self.params = item_params
             self.p_rapid.fill_(item_params.rapid_cost)
             self.p_repeat.fill_(item_params.repeat_cost)
             self.p_rhythm_temp.fill_(item_params.rhythm_temperature)
             self.p_articulation.fill_(item_params.articulation)
             return
-        if len(item_params) != self.group:
-            raise ValueError(f"Expected {self.group} Sampling items, got {len(item_params)}")
         self.p_rapid.copy_(torch.tensor([p.rapid_cost for p in item_params], device=self.device).view(self.group, 1, 1))
         self.p_repeat.copy_(torch.tensor([p.repeat_cost for p in item_params], device=self.device).view(self.group, 1, 1))
         self.p_rhythm_temp.copy_(torch.tensor([p.rhythm_temperature for p in item_params], device=self.device).view(self.group, 1, 1))

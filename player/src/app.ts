@@ -35,6 +35,8 @@ const selectedIndex=(x:Song,id=x.id)=>{
   const remembered=Number(localStorage.getItem('level-'+id)??-1)
   const options=x.levels.map((_,i)=>i).filter(i=>!+mode.value||x.levels[i].keys===+mode.value)
   if(options.includes(remembered))return remembered
+  const automatic=options.find(i=>x.levels[i].name==='Auto')
+  if(automatic!==undefined)return automatic
   return options.reduce((a,b)=>Math.abs((x.levels[a].rating??0)-12)<=Math.abs((x.levels[b].rating??0)-12)?a:b,options[0]??0)
 }
 function setView(next:Screen){

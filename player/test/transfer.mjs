@@ -36,6 +36,7 @@ try{
     await page.locator('#home:visible').waitFor()
     await page.locator('#home [data-action=create]').click()
     await page.locator('#songFile').setInputFiles(song)
+    await page.getByRole('radio',{name:'Custom'}).check()
     await page.locator('#targetQ').fill('9.5, 14')
     await page.selectOption('#output','osz')
     await snap('output')

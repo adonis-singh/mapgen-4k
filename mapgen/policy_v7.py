@@ -125,8 +125,11 @@ class Grammar(nn.Module):
         rc = params.rapid_cost if rapid_cost is None else rapid_cost
         if rapid_cost is not None or params.rapid_cost:
             # Keep pairs of fast gaps playable, then charge for extending them.
-            cost = .32 + 4.5 * (chain >= 2).float()
-            rhythm = rhythm - rc * cost[..., None] * (times - last[..., None] < 130)
+            gap = times - last[..., None]
+            cost = (.32 + 4.5 * (chain >= 2).float())[..., None] * (gap < 130)
+            # A broad acoustic peak can otherwise pay for two near-simultaneous
+            # rows. Leave room for closing holds and genuine fast notes.
+            rhythm = rhythm - rc * (cost + (90.-gap).clamp_min(0.) * .25)
         logits = raw.float() + F.pad(rhythm, (0, 2)) + params.density_bias * self.delta_bias
         rt = params.rhythm_temperature if rhythm_temperature is None else rhythm_temperature
         return log_distribution(logits, allowed, params, scale=rt, normalize=normalize)

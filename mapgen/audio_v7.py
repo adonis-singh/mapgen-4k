@@ -90,10 +90,15 @@ class SpectralFeatures:
             yield stems.div_(denom).mul_(std).add_(mean)
 
     @torch.inference_mode()
-    def __call__(self, stereo):
+    def __call__(self, stereo, *, measure_voice=False):
         waves = [torch.as_tensor(w, device=self.device, dtype=torch.float32) for w in stereo]
         mix_features = []
         for wave, stems in zip(waves, self.separate(waves), strict=True):
+            if measure_voice:
+                # The encoded stem dynamics are normalized independently.
+                # Measure the vocal share before losing the relative levels.
+                power = stems.square().sum(1)
+                self.voice_share = float(power[3] / power.sum().clamp_min(1e-8))
             dense = _stems_to_feat_v5(wave.mean(0), stems, self.device, return_device=True)
             steps = (len(dense) + 3) // 4
             fast = torch.cat((dense[:, :64], dense[:, 160:176]), dim=1)

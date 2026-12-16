@@ -5,8 +5,9 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import { unzipSync } from 'fflate'
 
-const [input, target = '12'] = process.argv.slice(2)
-const levels = target.trim().split(/\s*,\s*|\s+/).map(Number)
+const [input, target = 'auto'] = process.argv.slice(2)
+const mode = ['auto','easy','hard'].includes(target) ? target : 'custom'
+const levels = mode === 'custom' ? target.trim().split(/\s*,\s*|\s+/).map(Number) : []
 assert(input && process.env.URL && process.env.SHOTS)
 const youtube = /^https:\/\//.test(input)
 const output = process.env.SHOTS
@@ -52,13 +53,16 @@ try {
   const initial = await page.locator('.track').count()
   const create = page.locator('[data-action="create"]:visible')
   await create.click()
+  assert.ok(await page.getByRole('radio',{name:'Auto'}).isChecked())
+  assert.ok(await page.locator('#targetQ').isDisabled())
   await snap('upload')
   if (youtube) {
     await page.locator('#linkTab').click()
     await page.locator('#videoUrl').fill(input)
     await snap('youtube')
   } else await page.locator('#songFile').setInputFiles(input)
-  await page.locator('#targetQ').fill(target)
+  if(mode !== 'auto')await page.locator('input[name=difficulty][value='+mode+']').check()
+  if(mode === 'custom')await page.locator('#targetQ').fill(target)
   await snap('selected')
   await page.locator('#makeNow').click()
   await page.waitForFunction(
@@ -90,8 +94,8 @@ try {
   await page.locator('#download:visible').waitFor()
   assert.equal(submitted, 1)
   assert.equal(await page.locator('.track').count(), initial + 1)
-  assert.equal(await page.locator('.level').count(), levels.length)
-  assert.equal(await page.locator('#targetQ').inputValue(), levels.join(', '))
+  assert.equal(await page.locator('.level').count(), levels.length || 1)
+  if(mode === 'custom')assert.equal(await page.locator('#targetQ').inputValue(), levels.join(', '))
   const title = await page.locator('#songTitle').innerText()
   const selected = await page.locator('.level.selected').innerText()
   await page.waitForTimeout(500)
@@ -105,7 +109,11 @@ try {
   await file.saveAs(pack)
   const archive = unzipSync(await fs.readFile(pack))
   const charts = Object.keys(archive).filter((f) => f.endsWith('.qua'))
-  assert.deepEqual(charts.map(name => Number(name.match(/\(([\d.]+)\)\]\.qua$/)[1])), levels)
+  if(mode === 'custom')assert.deepEqual(charts.map(name => Number(name.match(/\(([\d.]+)\)\]\.qua$/)[1])), levels)
+  else {
+    assert.equal(charts.length,1)
+    assert.ok(charts[0].toLowerCase().endsWith('['+mode+'].qua'))
+  }
   assert(archive['audio.mp3'].length > 1000)
   assert.equal(deleted, 1)
   await page.reload()

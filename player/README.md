@@ -6,7 +6,7 @@ Select a song and a difficulty. Press **Enter** to start, **A S K L** to play an
 
 ## Make a map
 
-On the hosted player, choose **Make map** and upload an audio file or paste a YouTube or YouTube Music link. Enter one difficulty or several, such as `9, 12.5, 15`. Under **Output**, choose whether to add the pack to your library or download it directly. The server runs the model.
+On the hosted player, choose **Make map** and upload an audio file or paste a YouTube or YouTube Music link. Leave **Auto** selected to follow the song, choose **Easy** or **Hard** for a lighter or busier chart, or enter targets such as `9, 12.5, 15` under **Custom**. Under **Output**, choose whether to add the pack to your library or download it directly. The server runs the model.
 
 The hosted player accepts songs from 10 seconds to 5 minutes, files up to 12 MiB and up to three difficulties per song. You can submit three songs per hour from one IP address. Use recordings and links you have permission to process. Check [YouTube’s terms](https://www.youtube.com/static?template=terms) before submitting links.
 
@@ -59,7 +59,7 @@ With a running server, set `URL` to its address including the trailing slash and
 
 The private server uses [Tailscale Serve](https://tailscale.com/kb/1312/serve#identity-headers) to identify users. It trusts the login header on loopback. Restrict host and tailnet access to trusted users. Keep this server off the public internet. Tagged clients without a user identity cannot submit jobs.
 
-On a Linux GPU host, install [uv](https://docs.astral.sh/uv/), FFmpeg and ffprobe with the `fd` protocol, `flock` and a C++17 compiler. From the player directory, build the client and install the generator. Use your own audio for the first run so the service can use cached models offline.
+On a Linux GPU host, install [uv](https://docs.astral.sh/uv/), FFmpeg and ffprobe with the `fd` protocol, `flock` and a C++17 compiler. From the player directory, build the client and install the generator. Use your own audio for the first run. Download the speech model under the service account before starting the worker offline.
 
 ```bash
 npm run build:release
@@ -72,6 +72,7 @@ uv venv --python 3.12 "$service/venv"
 uv pip install --python "$service/venv/bin/python" --torch-backend cu128 \
   'torch==2.11.0' 'torchaudio==2.11.0' .. -r server/requirements.txt
 "$service/venv/bin/python" -m unittest discover -s server
+"$service/venv/bin/python" -c 'from torchaudio.pipelines import WAV2VEC2_ASR_BASE_960H as model; model.get_model()'
 "$service/venv/bin/mapgen" /path/to/song.mp3 --format qp --out-dir "$service/check"
 cp server/service.py "$service/"
 cp server/mapgen-player.service "$HOME/.config/systemd/user/"

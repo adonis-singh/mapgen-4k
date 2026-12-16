@@ -18,6 +18,7 @@ from .events_v7 import GAP, ROW_GAP
 from .rhythm import beat_coordinates, beat_to_time
 
 VALID_FORMATS = ("qp", "osz", "sm")
+MODES = ("easy", "auto", "hard")
 OSU_MANIA_4K_X = (64, 192, 320, 448)
 SM_TICKS = 48
 
@@ -35,12 +36,15 @@ def parse_formats(raw: str) -> tuple[str, ...]:
     return tuple(out)
 
 
-def parse_difficulties(single: float, multi: str | None) -> list[float]:
-    if not multi:
-        return [float(single)]
-    vals = [float(x.strip()) for x in multi.split(",") if x.strip()]
-    if not vals:
-        raise ValueError("empty --difficulties list")
+def parse_difficulties(single: float | str, multi: str | None) -> list[float] | str:
+    if multi is None and single in MODES:
+        return single
+    if multi is None:
+        vals = [float(single)]
+    else:
+        vals = [float(x.strip()) for x in multi.split(",")]
+    if any(not math.isfinite(q) or q <= 0 for q in vals) or len({f"{q:g}" for q in vals}) != len(vals):
+        raise ValueError("Enter distinct positive difficulties")
     return vals
 
 

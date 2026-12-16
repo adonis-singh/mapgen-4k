@@ -25,7 +25,7 @@ from .events_v7 import (GRID_POS_WEIGHTS, MAX_EVENTS, ROW_GAP, Events, edit_regi
                         limits, sequence)
 from .export import ChartDiff, difficulty_label, parse_difficulties, parse_formats, write_mapset
 from .layers_v7 import MAX_Q, MIN_Q, STEP, layer_context, layer_features
-from .metrics_v7 import (GridEvidence, LayerEvidence, alignment_score, audio_evidence, gameplay_score,
+from .metrics_v7 import (ArticulationEvidence, GridEvidence, LayerEvidence, alignment_score, audio_evidence, gameplay_score,
                          measure, phrase_pressure)
 from .policy_v7 import Sampling, gather_rows
 from .phrases_v7 import PhrasePool, Reprises
@@ -41,7 +41,7 @@ DEFAULT_SEED = 7171
 DEFAULT_REWRITES = 5
 
 
-def extract_audio(path, weights, device="cuda", chunks=6, *, on_cpu_done=None):
+def extract_audio(path, weights, device="cuda", chunks=6, *, on_cpu_done=None, recognize=True, progress=None):
     from .audio_v7 import SpectralFeatures
     from .audio_v4 import release_demucs
     from .transcribe_v7 import extract_acoustics
@@ -57,7 +57,11 @@ def extract_audio(path, weights, device="cuda", chunks=6, *, on_cpu_done=None):
     with ThreadPoolExecutor(max_workers=1) as pool:
         acoustics = pool.submit(_cpu_task)
         prior = BeatPrior(weights, device)(stereo)
-        fast, mid = SpectralFeatures(device, chunks)([stereo])[0]
+        extractor = SpectralFeatures(device, chunks)
+        fast, mid = extractor([stereo], measure_voice=recognize)[0]
+        if recognize:
+            voice_share = extractor.voice_share
+        del extractor
         release_demucs()
         gc.collect()
         if str(device).startswith("cuda"):
@@ -65,6 +69,17 @@ def extract_audio(path, weights, device="cuda", chunks=6, *, on_cpu_done=None):
         transcription, extra = acoustics.result()
     audio = aligned_audio(fast, mid, transcription["piano"], transcription["flux"])
     result = dict(audio, beat_prior=prior)
+    if recognize:
+        from .speech import landmarks, speech_candidate, word_starts
+        if speech_candidate(prior, voice_share):
+            if progress:
+                progress("Finding speech and pauses")
+            words = word_starts(mono, 44100, device)
+            events = landmarks(fast, words)
+            if len(words) >= 3 and len(events) >= 8:
+                result["speech"] = events
+            if str(device).startswith("cuda"):
+                torch.cuda.empty_cache()
     return (result, extra) if on_cpu_done is not None else result
 
 
@@ -176,6 +191,8 @@ class Generator:
         self.evidence = audio_evidence(audio)
         self.duration = (len(audio["fast"])-1)*10
         self.grid, self.pulse = clock_grid(self.timing, self.duration)
+        self.articulation_evidence = ArticulationEvidence(
+            audio, self.evidence["active"], self.grid, fixed_timing=timing is not None)
         self.features = layer_features(audio["fast"], audio["mid"], audio["piano"], audio["flux"],
                                        self.grid, self.pulse)
         self.first, self.end = limits(self.grid, self.duration)
@@ -211,8 +228,8 @@ class Generator:
         latent["mu"], latent["log_s"] = torch.nn.functional.softplus(mu), log_s.clamp(-4,1.5)
         return b, latent
 
-    def _styles(self, latent, rng):
-        noise = torch.randn((self.group,len(STYLE)), device=self.device, generator=rng)
+    def _styles(self, latent, rng, *, count=None):
+        noise = torch.randn((count or self.group,len(STYLE)), device=self.device, generator=rng)
         value = (latent["mu"] + .38 * latent["log_s"].exp() * noise) * self.model.scale_style
         value = value.clamp_min(0.)
         value[:, 2:].clamp_max_(1.)
@@ -235,6 +252,8 @@ class Generator:
         metrics.update(self.accents.score(notes))
         score = gameplay_score(metrics, self.q, comfortable=self.comfort)
         score += alignment_score(metrics)
+        metrics["articulation_score"] = self.articulation_evidence.score(notes)
+        score += metrics["articulation_score"]
         score += preference_score(self.preferences, metrics, self.q)
         # A flat tolerance around the target systematically picked the easiest
         # acceptable chart. Reward precision, with a steeper cost for outlier peaks.
@@ -362,7 +381,8 @@ class Generator:
                 candidates.extend(self._rescore(combined))
         return candidates
 
-    def _sample_levels(self, ordered, indices, candidates, seed, cap, controls, comfortable):
+    def _sample_levels(self, ordered, indices, candidates, seed, cap, controls, comfortable,
+                       *, natural=False):
         """Run independent levels in lockstep while preserving exact per-level QSS feedback and RNG."""
         m = len(indices)
         batch_group = m * self.group
@@ -371,7 +391,12 @@ class Generator:
         latents = []
         for idx in indices:
             q = ordered[idx]
-            _, latent = self._prepare_level(q, cap, controls, comfortable)
+            _, latent = self._prepare_level(q, cap, controls[idx] if natural else controls, comfortable)
+            if natural and comfortable:
+                # Even the busiest exploratory take should resist repeated
+                # presses on one attack when the prompts go above Q18.
+                self._sampling_params = replace(self._sampling_params,
+                                                rapid_cost=max(.55, self._sampling_params.rapid_cost))
             states.append(self._snapshot_level())
             latents.append(latent)
         sampler = self._ensure_sampler(batch_group, kv_events)
@@ -397,7 +422,7 @@ class Generator:
             for j in range(m):
                 st = states[j]
                 self._apply_level(st)
-                if r:
+                if r and not natural:
                     measured = np.median([c.metrics["rating"] for c in pools[j][-self.group:]])
                     change = np.clip(.85 * (self.q - measured), -.4 * self.q, .4 * self.q)
                     proposals[j] = float(np.clip(proposals[j] + change, .4 * self.q, min(2.4 * self.q, 36.)))
@@ -422,7 +447,12 @@ class Generator:
             for j in range(m):
                 self._apply_level(states[j])
                 lo_s, hi_s = j * self.group, (j + 1) * self.group
-                pools[j].extend(self._score(all_charts[lo_s:hi_s], truth[lo_s:hi_s]))
+                if natural:
+                    # Natural arrangements share one reference for musicality.
+                    # Do not steer or rank the samples by a numeric target.
+                    pools[j].extend(all_charts[lo_s:hi_s])
+                else:
+                    pools[j].extend(self._score(all_charts[lo_s:hi_s], truth[lo_s:hi_s]))
         return pools
 
     def _rescore(self, charts):
@@ -583,8 +613,17 @@ class Generator:
         # Taper the secondary model outside its Q7–18 training band.
         self.layer_weight = float(np.clip(1. - max(MIN_Q-q, q-MAX_Q)/3., 0., 1.))
         guide = torch.as_tensor(self.detail.guide(self.grid), device=self.device)
-        self.guidance = self.layer_weight * guide
+        row_bias, hold_bias = self.articulation_evidence.guide(q)
+        self.guidance = self.layer_weight * guide + torch.as_tensor(row_bias, device=self.device)
         self.articulation = articulation_cues(expected["grid"], logits, self.detail.jumps, self.layer_weight)
+        if not controls or "holds" not in controls:
+            # The sampler applies weight * support * clamp(gain, -3, 3).
+            # Encode the combined bias in that form, leaving chord cues intact.
+            cue = self.articulation
+            pitch = torch.as_tensor(hold_bias, device=self.device) / params.articulation
+            gain = cue[..., 0].clamp(-3., 3.) * cue[..., 2] + pitch
+            cue[..., 2] = (gain.abs()/3.).clamp_min(1.)
+            cue[..., 0] = gain / cue[..., 2]
         self._level_cache[cache_key] = (self._snapshot_level(), b, latent)
         return b, latent
 
@@ -598,17 +637,24 @@ class Generator:
         return b, latent
 
     @torch.no_grad()
-    def mapset(self, levels, *, candidates=32, rewrites=DEFAULT_REWRITES, alternatives=16, seed=DEFAULT_SEED,
+    def mapset(self, levels="auto", *, candidates=32, rewrites=DEFAULT_REWRITES, alternatives=16, seed=DEFAULT_SEED,
                cap=None, controls=None, comfortable=None, edit=None, bars=8, progress=None):
         if not 4<=bars<=8:
             raise ValueError("Mask lengths must be four to eight bars")
-        if len(set(levels)) != len(levels) or not levels:
-            raise ValueError("Provide distinct mapset difficulties")
         # Both lockstep levels and batched edits must use the full requested search.
         if edit is None and (candidates <= 0 or candidates % self.group):
             raise ValueError("Candidate count must be a positive multiple of the decoding group size")
         if (edit is not None or rewrites) and (alternatives <= 0 or alternatives % self.group):
             raise ValueError("Alternative count must be a positive multiple of the decoding group size")
+        if isinstance(levels, str):
+            from .arrangement import arrange
+            if edit is not None:
+                raise ValueError("Editing requires a numeric difficulty")
+            return [arrange(self, levels, candidates=candidates, seed=seed, cap=cap,
+                            controls=controls, comfortable=comfortable, bars=bars, progress=progress,
+                            rewrites=rewrites, alternatives=alternatives)]
+        if len(set(levels)) != len(levels) or not levels:
+            raise ValueError("Provide distinct mapset difficulties")
         ordered = sorted(levels)
         if comfortable is None:
             comfortable = MIN_Q <= ordered[0] and ordered[-1] <= MAX_Q
@@ -697,8 +743,8 @@ class Generator:
         by_q = dict(zip(ordered,zip(selected,histories)))
         return [by_q[q] for q in levels]
 
-    def generate(self, q, **kwargs):
-        return self.mapset([q], **kwargs)[0]
+    def generate(self, q="auto", **kwargs):
+        return self.mapset(q if isinstance(q, str) else [q], **kwargs)[0]
 
 
 def _load_into(module, state_dict, device, bf16_keys=()):
@@ -763,14 +809,24 @@ def load_generator(path, device="cuda", group=4, *, preloaded=None):
     return Generator(actor, critic, bundle["preference"], layers, acoustic, group=group)
 
 
+def chart_diffs(levels, results):
+    """Named modes report measured difficulty. Custom keeps the requested labels."""
+    if isinstance(levels, str):
+        (chart, _), = results
+        return [ChartDiff(levels.title(), chart.notes, chart.metrics["rating"])]
+    return [ChartDiff(difficulty_label(q), chart.notes, q)
+            for q, (chart, _) in zip(levels, results, strict=True)]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("audio", type=Path)
     parser.add_argument("--checkpoint", type=Path, default=ROOT/"mapgen.pt",
                         help="mapgen checkpoint (default: %(default)s)")
     parser.add_argument("--weights", type=Path, default=ROOT/"weights")
-    parser.add_argument("--difficulty", type=float, default=12.)
-    parser.add_argument("--difficulties")
+    difficulty = parser.add_mutually_exclusive_group()
+    difficulty.add_argument("--difficulty", default="auto", help="auto (default), easy, hard or a numeric target")
+    difficulty.add_argument("--difficulties", help="Comma-separated numeric targets")
     parser.add_argument("--format", default="all")
     parser.add_argument("--out-dir", type=Path, default=Path("out"))
     parser.add_argument("--title")
@@ -792,27 +848,31 @@ def main():
     for name in STYLE:
         parser.add_argument("--"+name, type=float)
     args = parser.parse_args()
-    levels = parse_difficulties(args.difficulty,args.difficulties)
+    try:
+        levels = parse_difficulties(args.difficulty,args.difficulties)
+    except ValueError as exc:
+        parser.error(str(exc))
     controls = {key:getattr(args,key) for key in STYLE if getattr(args,key) is not None}
     timing = None if args.bpm is None else [[args.offset_ms,60000./args.bpm,4.]]
     edit = None
     if args.edit_qua:
-        if len(levels)!=1 or args.bar is None or timing is not None:
+        if isinstance(levels, str) or len(levels)!=1 or args.bar is None or timing is not None:
             parser.error("Editing requires --bar, a single difficulty, and the original .qua timing")
         doc, notes, timing = parse_qua(args.edit_qua.read_text(encoding="utf-8-sig"), human_only=False)
         edit = sorted(notes), args.bar
     t0 = time.monotonic()
     torch.manual_seed(args.seed)
     audio, preloaded = extract_audio(args.audio, args.weights, args.device,
-                                     on_cpu_done=lambda: preload_generator(args.checkpoint))
+                                     on_cpu_done=lambda: preload_generator(args.checkpoint),
+                                     recognize=isinstance(levels, str) and timing is None)
     engine = load_generator(args.checkpoint, args.device, args.group, preloaded=preloaded)
     print(json.dumps(engine.song(audio,timing)),flush=True)
-    output = []
     results = engine.mapset(levels,candidates=args.candidates,rewrites=args.rewrites,
                             alternatives=args.alternatives,seed=args.seed,cap=args.max_chord,
                             controls=controls,comfortable=args.comfortable,edit=edit,bars=args.bars)
-    for q,(chart,edits) in zip(levels,results,strict=True):
-        output.append(ChartDiff(difficulty_label(q),chart.notes,q))
+    output = chart_diffs(levels, results)
+    for diff,(chart,edits) in zip(output,results,strict=True):
+        q = diff.rating
         print(json.dumps(dict(q=q, metrics=chart.metrics, stages=edits, elapsed=time.monotonic()-t0)),flush=True)
     paths = write_mapset(args.audio,output,engine.timing,args.out_dir,args.title or args.audio.stem,
                          args.artist,parse_formats(args.format))

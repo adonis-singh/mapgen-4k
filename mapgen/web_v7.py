@@ -9,8 +9,8 @@ import time
 
 import torch
 
-from .export import ChartDiff, difficulty_label, write_mapset
-from .generate_v7 import DEFAULT_SEED, extract_audio, load_generator, preload_generator
+from .export import write_mapset
+from .generate_v7 import DEFAULT_SEED, chart_diffs, extract_audio, load_generator, preload_generator
 
 
 def run(request):
@@ -24,20 +24,20 @@ def run(request):
     song = Path("audio.mp3")
     progress("Separating instruments and finding beats")
     ckpt = Path(request["checkpoint"])
+    levels = request["levels"]
     audio, preloaded = extract_audio(song, Path(request["weights"]),
-                                     on_cpu_done=lambda: preload_generator(ckpt))
+                                     on_cpu_done=lambda: preload_generator(ckpt),
+                                     recognize=isinstance(levels, str), progress=progress)
     progress("Planning patterns")
     generator = load_generator(ckpt, group=4, preloaded=preloaded)
     generator.song(audio)
-    levels = request["levels"]
     results = generator.mapset(levels, progress=progress)
-    diffs = []
+    diffs = chart_diffs(levels, results)
     summary = []
-    for q, (candidate, edits) in zip(levels, results, strict=True):
-        diffs.append(ChartDiff(difficulty_label(q), candidate.notes, q))
+    for diff, (candidate, edits) in zip(diffs, results, strict=True):
         summary.append(
             {
-                "q": q,
+                "q": diff.rating,
                 "measured": round(candidate.metrics["rating"], 2),
                 "notes": len(candidate.notes),
                 "edits": sum(e["accepted"] for e in edits[1:]),

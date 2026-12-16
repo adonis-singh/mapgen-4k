@@ -134,8 +134,17 @@
           <label for="videoUrl">YouTube or YouTube Music link</label>
           <input type="text" inputmode="url" autocomplete="off" spellcheck="false" id="videoUrl" placeholder="https://www.youtube.com/watch?v=…">
         </div>
-        <label class="chooseLevels">Difficulties
-          <input id="targetQ" type="text" placeholder="8, 12.5, 16" autocomplete="off" spellcheck="false" required>
+        <fieldset class="difficultyChoice">
+          <legend>Difficulty</legend>
+          <div>
+            <label><input type="radio" name="difficulty" value="auto" checked><span>Auto</span></label>
+            <label><input type="radio" name="difficulty" value="easy"><span>Easy</span></label>
+            <label><input type="radio" name="difficulty" value="hard"><span>Hard</span></label>
+            <label><input type="radio" name="difficulty" value="custom"><span>Custom</span></label>
+          </div>
+        </fieldset>
+        <label class="chooseLevels" id="customLevels" hidden>Targets
+          <input id="targetQ" type="text" placeholder="8, 12.5, 16" autocomplete="off" spellcheck="false" required disabled>
         </label>
         <label class="chooseLevels">Output
           <select id="output">

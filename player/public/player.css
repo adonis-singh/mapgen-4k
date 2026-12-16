@@ -256,6 +256,16 @@ body.imported #judgements b{font-size:1.8vh}
 #chooseSong strong{overflow-wrap:anywhere;max-width:100%;line-height:1.45}
 #chooseSong span{font-weight:450}
 #makerForm label{font-size:1.02em;font-weight:600}
+.difficultyChoice{border:0;min-width:0;margin:1.3em 0 0;padding:0}
+.difficultyChoice legend{padding:0;margin-bottom:.6em;font-weight:600}
+.difficultyChoice>div{display:grid;grid-template-columns:repeat(4,1fr);padding:4px;gap:3px;background:#0e131f;border-radius:6px}
+.difficultyChoice label{position:relative;cursor:pointer}
+.difficultyChoice input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:pointer}
+.difficultyChoice span{display:block;text-align:center;padding:.62em 0;color:#c1cdde;border-radius:4px}
+.difficultyChoice label:hover span{color:var(--blue)}
+.difficultyChoice input:checked+span{color:#83daff;background:#18364b;box-shadow:inset 0 0 0 1px #51c5f970}
+.difficultyChoice input:focus-visible+span{outline:2px solid var(--blue);outline-offset:1px}
+#customLevels{margin-top:.85em}
 #linkedSong{min-height:130px;padding-top:.45em}
 #videoUrl{display:block;width:100%;border:1px solid #53617b;background:#101522;border-radius:4px;margin:.7em 0;padding:.85em .95em}
 .chooseLevels,.makerActions{display:flex;justify-content:space-between;align-items:center;gap:10px;margin:1.35em 0 .85em}

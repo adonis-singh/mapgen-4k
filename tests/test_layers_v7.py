@@ -8,10 +8,59 @@ import torch
 from mapgen.accents_v7 import Accents
 from mapgen.events_v7 import DOWN, TAP, UP
 from mapgen.layers_v7 import CHANNELS, STEP, TARGETS, TRIPLE_METER, layer_context, layer_features, layer_targets
-from mapgen.metrics_v7 import LayerEvidence, phrase_pressure, rhythm_stats
+from mapgen.metrics_v7 import ArticulationEvidence, LayerEvidence, phrase_pressure, rhythm_stats
 from mapgen.phrases_v7 import PhrasePool, Reprises
 from mapgen.timing_v7 import clock_grid
 from mapgen.train_layers_v7 import LayerPlanner, Windows, objective
+
+
+class ArticulationTests(unittest.TestCase):
+    def setUp(self):
+        self.audio = dict(fast=np.zeros((600, 80), np.int8),
+                          piano=np.zeros((150, 176), np.uint8),
+                          beat_prior=np.zeros((300, 2), np.float16))
+        self.grid = np.arange(600) * 10.
+        self.active = np.arange(601) / 100.
+
+    def evidence(self, fixed=False):
+        return ArticulationEvidence(self.audio, self.active, self.grid, fixed_timing=fixed)
+
+    def test_sustained_pitch_and_short_notes_with_equal_energy(self):
+        self.audio['piano'][25:75, 38] = 220
+        held = self.evidence()
+        self.audio['piano'].fill(0)
+        for i in range(25, 75):
+            self.audio['piano'][i, 38 + i % 4] = 220
+        taps = self.evidence()
+        self.assertGreater(held.guide(12)[1][100], 0)
+        self.assertLess(taps.guide(12)[1][100], 0)
+        note = [(1000, 0, 3000)]
+        repeated = [(t, i % 4, -1) for i, t in enumerate(range(1000, 3000, 125))]
+        self.assertGreater(held.score(note), held.score(repeated))
+        self.assertGreater(held.score(note), taps.score(note))
+        self.assertGreater(held.score(note), held.score(note + [(1000, 1, 3000)]))
+
+    def test_rest_penalizes_both_new_presses_and_unreleased_holds(self):
+        self.active = np.minimum(self.active, 2.)
+        evidence = self.evidence()
+        for q in (9, 18):
+            self.assertLess(evidence.guide(q)[0][350], -8)
+        before = [(1000, 1, 1900)]
+        self.assertGreater(evidence.score(before), evidence.score(before + [(3500, 2, -1)]))
+        self.assertGreater(evidence.score(before), evidence.score([(1000, 1, 4500)]))
+
+    def test_real_attacks_without_a_beat(self):
+        self.audio['fast'][110:120, :64] = 40
+        rows, _ = self.evidence().guide(12)
+        self.assertGreater(rows[110], rows[85])
+
+    def test_metered_passage_or_manual_clock_preserves_existing_cues(self):
+        self.audio['beat_prior'][::25, 0] = 1.
+        self.audio['piano'][25:75, 38] = 230
+        for evidence in (self.evidence(), self.evidence(fixed=True)):
+            for guide in evidence.guide(12):
+                np.testing.assert_array_equal(guide, 0.)
+            self.assertEqual(evidence.score([(1000, 2, 3000)]), 0.)
 
 
 class LayersTest(unittest.TestCase):

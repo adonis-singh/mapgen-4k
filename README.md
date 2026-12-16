@@ -6,7 +6,7 @@ Turn a song into a four-key chart for Quaver, osu!mania or StepMania. You can pl
 
 [![The Mapgen player with three difficulties for In the Hall of the Mountain King](docs/player.png)](https://mapgen.saru-precision.workers.dev/?map=in-the-hall-of-the-mountain-king)
 
-Press **Enter** to start and **A S K L** to play. To try your own song, open **Make map**, upload audio or paste a YouTube link, then enter difficulties such as `9, 12.5, 15`. Choose **Output** to save the charts in your library or download a pack.
+Press **Enter** to start and **A S K L** to play. To try your own song, open **Make map**, upload audio or paste a YouTube link, then leave **Auto** selected or choose **Easy**, **Hard** or **Custom**. Choose **Output** to save the charts in your library or download a pack.
 
 ## Generate charts locally
 
@@ -24,10 +24,10 @@ uvx --from huggingface_hub hf download xdLawless/mapgen mapgen.pt --local-dir .
 Replace `song.mp3` with the path to your recording.
 
 ```bash
-mapgen song.mp3 --checkpoint ./mapgen.pt --difficulties 9,12.5,15 --format all --out-dir out
+mapgen song.mp3 --checkpoint ./mapgen.pt --format all --out-dir out
 ```
 
-You'll find three files in `out/`. Each contains the audio and all three charts.
+You'll find three files in `out/`. Each contains the recording and your chart.
 
 | Game | File | Export just this format |
 | --- | --- | --- |
@@ -39,7 +39,11 @@ The first run downloads [HTDemucs](https://huggingface.co/adefossez/HTDemucs), [
 
 ## Adjust the chart
 
-For a single difficulty, use `--difficulty 12`. The number in the chart name is the target. The player displays the measured rating. A short run of dense notes can feel much harder than the song's average.
+**Auto** picks a pattern that follows the recording and reports its measured difficulty. Use `--difficulty easy` for a lighter arrangement or `--difficulty hard` for more detail. These levels are relative to the song.
+
+Use `--difficulty 12` for a numeric target or `--difficulties 9,12.5,15` to get three charts in one pack. The level names show the requested ratings. The player displays the measured ratings.
+
+When the beat is unclear, mapgen checks whether a pitch continues before choosing a hold. On voice-dominant clips with a weak beat, Auto, Easy and Hard use [Wav2Vec2](https://docs.pytorch.org/audio/stable/generated/torchaudio.pipelines.WAV2VEC2_ASR_BASE_960H.html) to locate words and the isolated voice to time syllables and pauses. The first such run downloads the English speech model into the Torch cache. Recognition runs locally and saves no transcript. Background music and other languages can reduce accuracy.
 
 | To change | Option |
 | --- | --- |

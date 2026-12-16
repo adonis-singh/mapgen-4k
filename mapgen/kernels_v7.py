@@ -532,6 +532,7 @@ def _sample_delta_kernel(
     rhythm_j = tl.load(Row + b * stride_row + cand_c, mask=is_step, other=0.0)
     rc = tl.load(RapidCost + b)
     cost = tl.where(chain >= 2.0, 4.82, 0.32)
+    cost += tl.maximum(0., 90. - (times - last)) * .25
     rhythm_j = tl.where(is_step & (times - last < 130.0), rhythm_j - rc * cost, rhythm_j)
     db_j = tl.load(DeltaBias + j, mask=j < 194, other=0.0)
     rt = tl.load(RhythmTemp + b)

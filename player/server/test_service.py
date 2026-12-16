@@ -89,10 +89,25 @@ class QueueTests(AioHTTPTestCase):
         self.assertEqual(response.status, 400)
 
     async def test_invalid_difficulties(self):
-        for value in ("", "set", "0", "-1", "9,9.0", "7,,12", "9, ", "9,NaN", "inf", "8;12", "1.1.1", "12.00001,12.00002"):
+        for value in ("", "set", "auto,12", "custom", "0", "-1", "9,9.0", "7,,12", "9, ", "9,NaN", "inf", "8;12", "1.1.1", "12.00001,12.00002"):
             with self.subTest(value=value):
                 result = await self.client.post("/jobs", params={"level": value}, data=b"x", headers={"X-Mapgen": "1"})
                 self.assertEqual(result.status, 400)
+
+    async def test_default_and_relative_difficulties(self):
+        jobs = asyncio.Queue()
+
+        async def hold(job, config):
+            await jobs.put(job.levels)
+            await asyncio.Event().wait()
+
+        with patch.object(Job, "generate", hold):
+            for mode in (None, "auto", "easy", "hard"):
+                result = await self.client.post("/jobs", params={"level": mode} if mode else {},
+                                                data=b"song", headers={"X-Mapgen": "1"})
+                self.assertEqual(result.status, 200)
+                self.assertEqual(await jobs.get(), mode or "auto")
+                await self.remove("/jobs/" + (await result.json())["id"])
 
     async def test_custom_levels_for_files_and_links(self):
         jobs = asyncio.Queue()

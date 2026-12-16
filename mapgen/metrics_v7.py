@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import numpy as np
-from scipy.ndimage import maximum_filter1d, uniform_filter1d
+from scipy.ndimage import maximum_filter1d, minimum_filter1d, uniform_filter1d
 from scipy.signal import find_peaks
 from scipy.special import expit
 
@@ -176,6 +176,86 @@ def audio_evidence(audio):
     attention = np.r_[0., np.cumsum(active * (.01+.155*hit))]
     return dict(attack=attack, active=active_total, attention=attention, sustain=sustain,
                 releases=maximum_filter1d(releases, 3), duration=len(energy)/100)
+
+
+class ArticulationEvidence:
+    """Audio evidence for starts, sustained pitches and rests on a 10 ms clock."""
+
+    def __init__(self, audio, active, grid, *, fixed_timing):
+        bands = audio["fast"][:, :64].astype(np.float32) / 24
+        frames = np.arange(len(bands))
+        self.tick = np.rint(grid / 10).astype(int).clip(0, len(frames) - 1)
+        # A gap between attacks can be a held note. Only suppress a rest
+        # when the existing activity estimator is quiet on both sides.
+        self.rest = ~maximum_filter1d(np.diff(active) > 0, 51)
+
+        # Beat This! runs at 50 Hz. Smooth its peak confidence over two
+        # seconds, preserving the meter across brief breaks up to 3.5 s.
+        self.weak = np.zeros(len(frames), np.float32)
+        if not fixed_timing:
+            beats = audio["beat_prior"][:, 0].astype(np.float32)
+            confidence = uniform_filter1d(maximum_filter1d(beats, 70), 100)
+            local = np.interp(frames / 2, np.arange(len(beats)), confidence)
+            surrounding = np.interp(frames / 2, np.arange(len(beats)), maximum_filter1d(beats, 351))
+            self.weak = ((.9-local)/.5).clip(0., 1.)**2 * ((.95-surrounding)/.2).clip(0., 1.)
+            self.weak = self.weak.astype(np.float32)
+
+        # Compare adjacent spectra instead of treating loudness or a
+        # locally normalized fluctuation in a fade as a new attack.
+        smooth = uniform_filter1d(bands, 4, axis=0)
+        rise = (smooth[(frames+2).clip(max=len(frames)-1)] - smooth[(frames-4).clip(min=0)]).clip(0).mean(1)
+        peaks = find_peaks(rise, distance=9, prominence=.045)[0]
+        attack = np.zeros_like(rise)
+        attack[peaks] = np.clip((rise[peaks]-.07) / max(.26, np.percentile(rise, 98)-.07), 0., 1.)
+        attack = maximum_filter1d(attack, 5)
+
+        # Basic Pitch runs at 25 Hz. Follow each pitch separately for 320 ms
+        # before pooling keys, so a fast run cannot look like one sustain.
+        keys = audio["piano"][:, :88].astype(np.float32) / 255
+        stable = minimum_filter1d(keys, 8, axis=0, origin=-4, mode="constant")
+        previous = uniform_filter1d(keys, 4, axis=0, origin=1, mode="constant")
+        previous = np.pad(previous, ((2, 0), (0, 0)))[:-2]
+        pitch_frame = ((frames+2)//4).clip(max=len(keys)-1)
+        self.sustain = ((stable.max(1)[pitch_frame]-.20)/.32).clip(0., 1.)
+        onset = (stable-previous).max(1)[pitch_frame]
+        lift = (maximum_filter1d(onset, 13)/.24).clip(0., 1.)
+        support = np.maximum(attack, .75*lift)
+        self.quiet = self.weak * (1.-3.*uniform_filter1d(attack, 90)).clip(0., 1.)
+        self.unsupported = self.quiet * (1.-support)
+        self.row = self.weak * (7.5*support - 2.6 - 4.2*self.sustain*(1.-support))
+        self.hold = self.weak * (2.25*self.sustain + 3.1*lift - 1.6).clip(-1.6, 2.4)
+        self.pitch_sum = np.vstack((np.zeros((1, 88)), np.cumsum(keys, axis=0, dtype=np.float64)))
+
+    def guide(self, q):
+        # More difficult charts can follow subtler attacks, including those
+        # under an ongoing note. Silence is independent of the requested Q.
+        bias = self.row * (1.-np.clip((q-12)/24, 0., .4))
+        bias[self.rest] = -12.
+        return bias[self.tick].astype(np.float32), self.hold[self.tick]
+
+    def score(self, notes):
+        """Score the whole held interval, counting overlapping coverage once."""
+        t, _, end = np.asarray(notes, np.int32).reshape(-1, 3).T
+        held = end > t
+        heads = (t//10).clip(0, len(self.rest)-1)
+        tails = (end[held]//10).clip(0, len(self.rest)-1)
+        delta = np.zeros(len(self.rest), np.int32)
+        np.add.at(delta, heads[held], 1)
+        np.add.at(delta, tails, -1)
+        count = np.cumsum(delta)
+        cost = .15*self.rest[heads].sum() + .025*count[self.rest].sum()
+        # Penalize repeated starts on a continuous sound. Reward tracking
+        # it with one lane, with no extra credit for stacking more holds.
+        covered = (count > 0) * self.quiet * self.sustain * ~self.rest
+        # A long run of unrelated pitches should not reward a single long hold.
+        a = heads[held]//4
+        b = (tails+3)//4
+        confidence = (self.pitch_sum[b]-self.pitch_sum[a]).max(axis=1)/np.maximum(1, b-a)
+        unsupported = ((.40-confidence)/.40).clip(0., 1.)
+        cost += .012*np.sum(unsupported * self.weak[heads[held]] * (tails-heads[held]))
+        cost += 5.*self.unsupported[heads].sum()/(len(self.rest)/100)
+        cost += 9.*np.mean(np.maximum(0, count-1)*self.quiet)
+        return float(16.*covered.mean() - cost)
 
 
 def coverage_deadlines(grid, audio):

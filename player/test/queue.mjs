@@ -43,7 +43,11 @@ assert.deepEqual(new Uint8Array(await file.arrayBuffer()), payload)
 assert.equal((await worker('finish', file.headers.get('X-Lease'), payload)).status, 204)
 assert.deepEqual(new Uint8Array(await (await receipt(second.id, 'GET', 'map.qp')).arrayBuffer()), payload)
 assert.equal((await receipt(second.id, 'DELETE')).status, 204)
-const third = await (await submit()).json()
+const third = await (await fetch(origin+'/api/jobs', {
+  method:'POST', headers:{...headers,'Content-Type':'application/json'}, body:JSON.stringify({url:source})
+})).json()
+const automatic = await worker('claim')
+assert.equal(automatic.headers.get('X-Levels'),'auto')
 assert.equal((await receipt(third.id, 'DELETE')).status, 204)
 assert.equal((await submit()).status, 429)
 console.log(

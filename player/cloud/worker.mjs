@@ -138,13 +138,13 @@ export class MapQueue extends DurableObject {
         return error(415, 'Upload a song file.')
       if (!length || length > 12 * MiB) return error(413, 'Choose a file up to 12 MB.')
     }
-    const token = url.searchParams.get('level') ?? ''
+    const token = url.searchParams.get('level') ?? 'auto'
     const levels = token.split(',').map(Number)
-    if (
+    if (!['auto', 'easy', 'hard'].includes(token) && (
       !/^(?:\d{1,2}(?:\.\d{0,3})?)(?:,\d{1,2}(?:\.\d{0,3})?){0,2}$/.test(token) ||
       levels.some((n) => n < 1 || n > 30) ||
       new Set(levels).size !== levels.length
-    )
+    ))
       return error(400, 'Enter up to three distinct difficulties from 1 to 30, with up to 3 decimal places.')
     let title
     try {

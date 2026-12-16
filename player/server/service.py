@@ -33,7 +33,9 @@ class SongError(Exception):
     """An input or generation error that can be shown to the player."""
 
 
-def difficulties(value: str) -> list[float]:
+def difficulties(value: str) -> str | list[float]:
+    if value in ("auto", "easy", "hard"):
+        return value
     parts = re.split(r"\s*,\s*|\s+", value.strip())
     if any(not re.fullmatch(r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)", part) for part in parts):
         raise web.HTTPBadRequest(text="Enter numbers separated by commas or spaces.")
@@ -81,7 +83,7 @@ def clean(text: str) -> str:
 class Job:
     root: Path
     title: str
-    levels: list[float]
+    levels: str | list[float]
     video: str = ""
     owner: str = ""
     artist: str = ""
@@ -321,7 +323,8 @@ class Job:
             ),
             error="Map generation failed. Try another track or difficulty.",
         )
-        if len(self.charts) != len(self.levels) or not (self.root / "map.qp").is_file():
+        expected = 1 if isinstance(self.levels, str) else len(self.levels)
+        if len(self.charts) != expected or not (self.root / "map.qp").is_file():
             raise SongError("Generation ended before all the requested charts were ready.")
         self.state = "ready"
         self.stage = "Map ready"
@@ -402,7 +405,7 @@ def create_app(config):
             raise web.HTTPTooManyRequests(text="The map queue is full. Try again in a few minutes.")
         if active[login] >= MAX_PER_USER:
             raise web.HTTPTooManyRequests(text="Wait for one of your two maps to finish.")
-        levels = difficulties(request.query.get("level", ""))
+        levels = difficulties(request.query.get("level", "auto"))
         if request.content_type == "application/json" and not config.youtube:
             raise web.HTTPUnsupportedMediaType(text="Video links are disabled. Upload an audio file.")
         now = asyncio.get_running_loop().time()
