@@ -1,0 +1,17 @@
+[Unit]
+Description=Mapgen private player generation queue
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/mapgen-service
+Environment=PATH=%h/.local/share/mapgen-service/venv/bin:/usr/local/bin:/usr/bin
+Environment=HF_HUB_OFFLINE=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=3
+ExecStart=%h/.local/share/mapgen-service/venv/bin/python service.py --python %h/.local/share/mapgen-service/venv/bin/python --weights %h/models/mapgen/weights --checkpoint %h/models/mapgen/mapgen.pt --gpu-fraction .65
+Restart=on-failure
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

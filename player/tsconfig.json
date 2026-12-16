@@ -1,0 +1,9 @@
+{
+  "compilerOptions": {
+    "target":"es2023","module":"esnext","moduleResolution":"bundler",
+    "allowImportingTsExtensions":true,"strict":true,"noEmit":true,
+    "lib":["dom","dom.iterable","es2023"],"types":[],"skipLibCheck":true,
+    "noUnusedLocals":true,"noUnusedParameters":true
+  },
+  "include":["src/**/*.ts"]
+}

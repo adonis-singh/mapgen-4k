@@ -1,0 +1,30 @@
+[Unit]
+Description=Mapgen outbound public generation worker
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/mapgen-public
+EnvironmentFile=%h/.config/mapgen/queue.env
+Environment=HF_HUB_OFFLINE=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=3
+Environment=ENGINE_PYTHON=%h/.local/share/mapgen-service/venv/bin/python
+Environment=ENGINE_WEIGHTS=%h/models/mapgen/weights
+Environment=ENGINE_MODEL=%h/models/mapgen/mapgen.pt
+ExecStart=%h/.local/share/mapgen-service/venv/bin/python pull.py
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%t
+RuntimeDirectory=mapgen-public
+Environment=TRITON_CACHE_DIR=%t/mapgen-public/triton CUDA_CACHE_PATH=%t/mapgen-public/cuda
+MemoryMax=8G
+TasksMax=256
+CPUQuota=400%
+Nice=8
+
+[Install]
+WantedBy=default.target

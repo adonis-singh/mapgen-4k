@@ -1,0 +1,25 @@
+.venv/
+data/
+runs/
+out/
+songs/
+__pycache__/
+*.pyc
+*.pt
+*.ckpt
+*.qp
+!player/demo/In the Hall of the Mountain King.qp
+!player/demo/At the Speed of Light.qp
+!player/demo/Chaoz Fantasy.qp
+!player/demo/Glorious Morning.qp
+!player/demo/The Entertainer.qp
+!player/demo/Monkeys Spinning Monkeys.qp
+*.osz
+*.mp3
+*.ogg
+*.wav
+*.flac
+*.egg-info/
+dist/
+build/
+.pytest_cache/

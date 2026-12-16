@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#14171f">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; worker-src 'self'; object-src 'none'; base-uri 'none'">
+  <title>Mapgen · Rhythm Player</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="preload" href="inter.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="player.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <div id="backdrop"></div>
+  <main id="library" class="view">
+    <header class="border">
+      <button class="brand" data-action="home" aria-label="Mapgen menu"><img src="icon.svg" alt=""><b>Mapgen</b></button>
+      <button data-action="clear" id="homeButton" aria-label="Home" aria-current="page"><i data-lucide="house"></i><span>Home</span></button>
+      <button data-action="create" id="makeButton" aria-haspopup="dialog" aria-controls="maker"><i data-lucide="audio-lines"></i><span>Make map</span></button>
+      <button data-action="upload" id="importButton" aria-label="Import maps" title="Quaver, osu!mania or StepMania"><i data-lucide="folder-up"></i><span>Import maps</span></button>
+      <button data-action="skin" class="wide"><i data-lucide="paintbrush"></i>Skins</button>
+      <div class="grow"></div>
+      <button data-action="sound" class="icon" title="Volume" aria-label="Volume"><i data-lucide="volume-2"></i></button>
+      <button data-action="fullscreen" class="icon" title="Fullscreen" aria-label="Fullscreen"><i data-lucide="maximize"></i></button>
+    </header>
+    <div class="filters">
+      <label id="searchBox"><i data-lucide="search"></i><input id="search" type="search" placeholder="Search for a map..." autocomplete="off" spellcheck="false" aria-label="Search for a map"></label>
+      <span id="available"></span>
+      <div class="grow"></div>
+      <label class="filter"><span>Mode</span><select id="mode" aria-label="Filter by mode"><option value="0">All modes</option></select></label>
+      <label class="filter"><span>Group by</span><select id="group" aria-label="Group by"><option value="sets">Mapsets</option><option value="levels">Difficulties</option></select></label>
+      <label class="filter"><span>Sort by</span><select id="sort" aria-label="Sort by"><option value="added">Date added</option><option value="title">Title</option><option value="artist">Artist</option><option value="rating">Difficulty</option><option value="duration">Length</option><option value="bpm">BPM</option></select></label>
+    </div>
+    <div class="selection">
+      <section id="left">
+        <div class="mapinfo">
+          <div class="songtext"><h1 id="songTitle">Loading library…</h1><p id="songArtist"></p></div>
+          <div class="metadata">
+            <span><i data-lucide="clock-3"></i><b id="length"></b></span>
+            <span><i data-lucide="activity"></i><b id="bpm"></b> BPM</span>
+            <span><i data-lucide="layers-3"></i><b id="noteCount"></b> notes</span>
+          </div>
+          <div id="levels" aria-label="Difficulty"></div>
+        </div>
+        <img id="sleeve" hidden alt="">
+        <section class="leaderboard" hidden>
+          <h2>Scores</h2>
+          <div id="scores"></div>
+        </section>
+        <div class="personal" hidden><h2>Personal Best<i data-lucide="trophy"></i></h2><div id="best"></div></div>
+      </section>
+      <section class="maplist" aria-label="Maps">
+        <div id="mapHeading" hidden><button data-action="all"><i data-lucide="chevron-left"></i>All maps</button><span id="mapHeadingTitle"></span></div>
+        <div id="tracks"></div>
+        <div id="empty" hidden><i data-lucide="search"></i><strong>No maps found</strong><button data-action="clear">Clear search</button></div>
+        <div id="playerStrip">
+          <button data-action="previous" class="icon" title="Previous map" aria-label="Previous map"><i data-lucide="skip-back"></i></button>
+          <button data-action="music" class="icon" id="previewSong" title="Play song" aria-label="Play song"><i data-lucide="play"></i></button>
+          <button data-action="next" class="icon" title="Next map" aria-label="Next map"><i data-lucide="skip-forward"></i></button>
+          <time id="atTime">0:00</time><input type="range" min="0" max="1" step="1" value="0" id="seek" aria-label="Song position"><time id="endTime">0:00</time>
+          <button data-action="download" id="download" hidden aria-label="Export mapset"><i data-lucide="download"></i><span>Export</span></button>
+          <button data-action="remove" class="icon" id="remove" hidden title="Remove imported pack" aria-label="Remove imported pack"><i data-lucide="trash-2"></i></button>
+        </div>
+      </section>
+    </div>
+    <footer class="border">
+      <button data-action="back" class="back"><i data-lucide="arrow-left"></i>Back</button>
+      <button data-action="options"><i data-lucide="settings"></i>Options</button>
+      <button data-action="mods"><i data-lucide="sliders-horizontal"></i>Modifiers<span id="modsLabel"></span></button>
+      <button data-action="preview"><i data-lucide="eye"></i>Map Preview</button>
+      <div class="grow"></div>
+      <button data-action="random"><i data-lucide="shuffle"></i>Random <kbd>F2</kbd></button>
+      <button id="play" class="primary" data-action="play" disabled><i data-lucide="play"></i><span>Play</span><kbd>Enter</kbd></button>
+    </footer>
+  </main>
+  <section id="home" class="view" hidden>
+    <div class="titlemark"><img src="icon.svg" alt=""><strong>Mapgen</strong></div>
+    <div class="home-actions"><button id="openLibrary" data-action="library"><i data-lucide="play"></i>Play</button>
+      <button data-action="create"><i data-lucide="audio-lines"></i>Make map</button>
+      <button data-action="upload"><i data-lucide="folder-up"></i>Import maps</button>
+      <button data-action="options"><i data-lucide="settings"></i>Options</button>
+    </div>
+    <span class="credits"><button data-action="about">About Mapgen</button></span>
+  </section>
+  <section id="game" class="view" hidden>
+    <div id="stage"><canvas id="field" aria-label="Note playfield"></canvas><canvas class="side-feedback" aria-hidden="true"></canvas><div id="hp"><div></div></div><div id="bubbles"></div></div>
+    <div class="scoreboard"><strong id="points">0000000</strong><span id="rating"></span></div>
+    <div class="accuracy"><strong><em id="grade"></em><span id="accuracy">100.00%</span></strong><span id="kps"></span></div>
+    <div id="judgements"></div>
+    <div id="nowPlaying"><strong></strong><span></span></div>
+    <div class="timebar"><span id="elapsed"></span><span id="remaining"></span><div id="progress"></div></div>
+    <button class="icon" data-action="pause" id="pause" title="Pause (Esc)" aria-label="Pause"><i data-lucide="pause"></i></button>
+    <button id="skip" data-action="skip" hidden>Skip intro <kbd>Space</kbd></button>
+    <span id="fps"></span>
+    <div id="intro"><strong></strong><span></span><b></b></div>
+    <div id="paused" hidden><section><span id="pauseTitle"></span><h1>Paused</h1><div id="pauseStat"></div>
+      <button class="primary" data-action="resume"><i data-lucide="play"></i>Continue <kbd>Esc</kbd></button>
+      <button data-action="retry"><i data-lucide="rotate-ccw"></i>Retry <kbd>R</kbd></button>
+      <button data-action="options"><i data-lucide="settings"></i>Options</button>
+      <button data-action="library"><i data-lucide="arrow-left"></i>Song Select <kbd>Q</kbd></button>
+    </section></div>
+  </section>
+  <section id="results" class="view" hidden>
+    <header class="border"><img src="icon.svg" alt=""><strong>Results</strong><div class="grow"></div><span id="resultMode"></span></header>
+    <div class="report">
+      <div class="report-header"><h1 id="resultTitle"></h1><p id="resultArtist"></p></div>
+      <div class="report-main">
+        <div class="report-grade"><b id="resultGrade"></b><span id="resultState"></span></div>
+        <div class="breakdown"><div id="resultStats"></div><div id="resultJudgements"></div></div>
+      </div>
+      <h2>Hit Error <span id="resultTiming"></span></h2>
+      <canvas id="timingPlot" aria-label="Timing errors by song position"></canvas>
+    </div>
+    <footer class="border"><button class="back" data-action="library"><i data-lucide="arrow-left"></i>Song Select <kbd>Esc</kbd></button><div class="grow"></div><button data-action="options"><i data-lucide="settings"></i>Options</button><button class="primary" data-action="retry"><i data-lucide="rotate-ccw"></i>Retry <kbd>Enter</kbd></button></footer>
+  </section>
+  <dialog id="panel" aria-labelledby="panelTitle"><div class="panel-top"><h1 id="panelTitle"></h1><button data-action="close" class="icon" aria-label="Close"><i data-lucide="x"></i></button></div><div id="content"></div></dialog>
+  <dialog id="maker" aria-labelledby="makerTitle">
+    <div class="panel-top"><h1 id="makerTitle">Make a map</h1><button id="makerClose" class="icon" aria-label="Close"><i data-lucide="x"></i></button></div>
+    <form id="makerForm">
+      <div id="makerInput">
+        <div class="sources" role="group" aria-label="Song source">
+          <button type="button" id="fileTab" aria-pressed="true"><i data-lucide="file-audio"></i>Upload song</button>
+          <button type="button" id="linkTab" aria-pressed="false"><i data-lucide="circle-play"></i>YouTube</button>
+        </div>
+        <div id="localSong">
+          <input hidden type="file" id="songFile" accept="audio/*,video/*,.flac,.opus,.m4a,.ogg,.wav,.mp3,.aac,.aiff,.webm">
+          <button id="chooseSong" type="button">
+            <i data-lucide="folder-up"></i><strong id="fileName">Choose a song</strong>
+            <span>Audio or video · 512 MB · 12 min max</span>
+          </button>
+        </div>
+        <div id="linkedSong" hidden>
+          <label for="videoUrl">YouTube or YouTube Music link</label>
+          <input type="text" inputmode="url" autocomplete="off" spellcheck="false" id="videoUrl" placeholder="https://www.youtube.com/watch?v=…">
+        </div>
+        <label class="chooseLevels">Difficulties
+          <input id="targetQ" type="text" placeholder="8, 12.5, 16" autocomplete="off" spellcheck="false" required>
+        </label>
+        <label class="chooseLevels">Output
+          <select id="output">
+            <option value="library">Add to library</option>
+            <option value="qp">Download Quaver (.qp)</option>
+            <option value="osz">Download osu!mania (.osz)</option>
+            <option value="sm">Download StepMania (.zip)</option>
+          </select>
+        </label>
+        <button type="submit" class="primary" id="makeNow"><i data-lucide="audio-lines"></i><span>Make map</span></button>
+      </div>
+      <div id="making" hidden>
+        <h2 id="makingTitle"></h2>
+        <p id="makingStage" role="status"></p>
+        <div class="makerActions">
+          <button id="cancelMap" type="button">Cancel</button>
+          <button id="continuePlaying" type="button" class="primary">Back to library</button>
+        </div>
+      </div>
+      <p id="makerError" role="alert" hidden></p>
+    </form>
+  </dialog>
+  <div id="drop" hidden><div><i data-lucide="folder-up"></i>Drop files here</div></div>
+  <div id="busy" hidden><span>Loading…</span></div>
+  <div id="toast" role="status" hidden></div>
+  <input type="file" id="pick" accept=".qp,.osz,.zip,.sm,.osu,.qua,audio/*,.ogg,.mp3,.flac,.wav,.m4a,.jpg,.png,.webp" multiple hidden>
+  <input type="file" id="skinPick" accept=".zip" hidden>
+</body></html>

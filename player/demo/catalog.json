@@ -1,0 +1,94 @@
+[
+  {
+    "title": "In the Hall of the Mountain King",
+    "pack": "In the Hall of the Mountain King.qp",
+    "creator": "mapgen",
+    "art": "grieg",
+    "sha256": "c60b1464a26430861c6a333f2053256be0e1ec133596046a83917288b50fd6b3",
+    "targets": [
+      10.5,
+      12,
+      13.5
+    ],
+    "replaces": [
+      "c4b98e1a0e5f8338e1bf63a44bb5eeac0dea695a54f923bbbf7ec0d9f6505ab2"
+    ],
+    "sameNotesAs": "e27ea9792ca30c19303fceff5b79c09cfcc189b66a0b2ee66a1eb0b6c8a4f849"
+  },
+  {
+    "title": "At the Speed of Light",
+    "pack": "At the Speed of Light.qp",
+    "creator": "mapgen",
+    "art": "light",
+    "sha256": "d4d9ca1ac611a4d287bfff5161cb83a9705b8efc516907c69f83b1319825ec05",
+    "targets": [
+      10,
+      13,
+      16
+    ],
+    "replaces": [
+      "f7f1af95cf343e59d10bb39a45d9f9e8600254f8d5553e6d67a84bafb256b61b"
+    ]
+  },
+  {
+    "title": "Chaoz Fantasy",
+    "pack": "Chaoz Fantasy.qp",
+    "creator": "mapgen",
+    "art": "chaoz",
+    "sha256": "0d80eeb3c7f221e00bff03fbb858ef651a7b1ea63233b52fead1453db84c9da7",
+    "targets": [
+      9,
+      12,
+      15
+    ],
+    "replaces": [
+      "b9e1d6914b92edf93378ea37f93a0382c248d0470ec5ad73de96a40256e633a5"
+    ]
+  },
+  {
+    "title": "Glorious Morning",
+    "pack": "Glorious Morning.qp",
+    "creator": "mapgen",
+    "art": "glorious",
+    "sha256": "146a0df4ade0257b08cd501ae46b1c7449603201c7658779de8fa26946345949",
+    "targets": [
+      9,
+      12,
+      15
+    ],
+    "replaces": [
+      "e367212978789da1bfca63b944110b968759ebbfb08c431a6a0265c0f183db65"
+    ]
+  },
+  {
+    "title": "The Entertainer",
+    "pack": "The Entertainer.qp",
+    "creator": "mapgen",
+    "art": "joplin",
+    "sha256": "08dc5241de419edf9693ad20797389cb735d9b6fc06bfb6936568bb707f13077",
+    "targets": [
+      9,
+      12,
+      15
+    ],
+    "replaces": [
+      "b86d5943602fac6ecb400f505dd258f696d0e9cbde593a8e3692f10fc05f432a"
+    ],
+    "sameNotesAs": "a783cf0c3333cce64fdafdfbed6c65b20ef851463608bb1256034105d3bfa0e5"
+  },
+  {
+    "title": "Monkeys Spinning Monkeys",
+    "pack": "Monkeys Spinning Monkeys.qp",
+    "creator": "mapgen",
+    "art": "monkeys",
+    "sha256": "a5bb345c23849ad0786aa0bc5157a9f2d4039660fe00282e55754d475f36dc14",
+    "targets": [
+      7,
+      10,
+      13
+    ],
+    "replaces": [
+      "a5147a5425951a3872fe8801e70bdc5b667f9b1f90192481e95a73d19e3c0a4a"
+    ]
+  }
+]

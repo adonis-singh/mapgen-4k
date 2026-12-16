@@ -1,0 +1,17 @@
+Mapgen Player
+
+This independent browser player contains adaptations of Quaver's selection,
+timing, playfield and keyboard gameplay code. The adaptations replace native
+rendering, audio, input and storage with browser implementations.
+
+Quaver and Quaver.API
+Copyright (c) Swan & The Quaver Team <support@quavergame.com>.
+https://github.com/Quaver/Quaver
+https://github.com/Quaver/Quaver.API
+
+This Source Code Form is subject to the terms of the Mozilla Public
+License, v. 2.0. If a copy of the MPL was not distributed with this
+file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+The corresponding player source is in source.zip next to the web player.
+Open About Mapgen to download it. No Quaver game assets are bundled.

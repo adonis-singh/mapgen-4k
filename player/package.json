@@ -1,0 +1,33 @@
+{
+  "name": "mapgen-player",
+  "version": "1.0.0",
+  "scripts": {
+    "build": "node scripts/build.mjs --demo",
+    "build:public": "node scripts/build.mjs --public",
+    "build:private": "node scripts/build.mjs --private",
+    "build:release": "node scripts/build.mjs --release",
+    "test:demo": "node test/demo.mjs",
+    "check": "tsc --noEmit",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "test:private": "MAPGEN_PRIVATE=1 node --test test/*.test.mjs",
+    "serve": "python3 -m http.server 4189 --bind 127.0.0.1 --directory dist-demo",
+    "serve:private": "python3 -m http.server 4189 --bind 127.0.0.1 --directory dist",
+    "e2e": "node test/browser.mjs"
+  },
+  "license": "MPL-2.0",
+  "type": "module",
+  "private": true,
+  "dependencies": {
+    "@fontsource-variable/exo-2": "^5.3.1",
+    "@fontsource-variable/inter": "^5.3.2",
+    "fflate": "^0.8.4",
+    "lucide": "^1.91.0",
+    "yaml": "^2.9.1"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "playwright-core": "1.66.0",
+    "prettier": "3.10.2",
+    "typescript": "^7.0.2"
+  }
+}

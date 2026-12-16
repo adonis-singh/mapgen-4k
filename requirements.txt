@@ -1,0 +1,14 @@
+# Install PyTorch first for your GPU or CPU: https://pytorch.org/get-started/locally/
+demucs>=4.0.0
+einops
+mutagen
+numpy>=2
+pyyaml
+requests
+soundfile
+soxr
+torchaudio
+tqdm
+onnxruntime
+scipy
+beat-this==1.1.0

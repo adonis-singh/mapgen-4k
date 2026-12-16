@@ -1,0 +1,8 @@
+node_modules/
+dist/
+dist-release/
+dist-demo/
+test-output/
+dist-public/
+.wrangler/
+.dev.vars*
