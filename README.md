@@ -10,7 +10,7 @@ Press **Enter** to start and **A S K L** to play. To try your own song, open **M
 
 ## Generate charts locally
 
-You'll need Linux, an NVIDIA GPU, FFmpeg, a C++17 compiler and [uv](https://docs.astral.sh/uv/). We tested the generator on an RTX 3060 with 12 GB of VRAM and an RTX 5090. For a private checkout, sign in to GitHub and run `uvx --from huggingface_hub hf auth login` with an account that can read the weights.
+You'll need Linux, an NVIDIA GPU, FFmpeg, a C++17 compiler and [uv](https://docs.astral.sh/uv/). We tested the generator on an RTX 3060 with 12 GB of VRAM and an RTX 5090.
 
 ```bash
 git clone https://github.com/adonis-singh/mapgen-4k.git
