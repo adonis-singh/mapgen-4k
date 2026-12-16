@@ -2,9 +2,9 @@
 
 Turn a song into a four-key chart for Quaver, osu!mania or StepMania. You can play it in the browser, download it, or regenerate a few bars that feel off.
 
-[Play or make a map](https://mapgen.saru-precision.workers.dev) · [Download the weights on Hugging Face](https://huggingface.co/xdLawless/mapgen) · [Train the model](docs/training.md) · [Read the benchmarks](docs/evaluation.md)
+[Play or make a map](https://playmapgen.pages.dev) · [Download the weights on Hugging Face](https://huggingface.co/xdLawless/mapgen) · [Train the model](docs/training.md) · [Read the benchmarks](docs/evaluation.md)
 
-[![The Mapgen player with three difficulties for In the Hall of the Mountain King](docs/player.png)](https://mapgen.saru-precision.workers.dev/?map=in-the-hall-of-the-mountain-king)
+[![The Mapgen player with three difficulties for In the Hall of the Mountain King](docs/player.png)](https://playmapgen.pages.dev/?map=in-the-hall-of-the-mountain-king)
 
 Press **Enter** to start and **A S K L** to play. To try your own song, open **Make map**, upload audio or paste a YouTube link, then leave **Auto** selected or choose **Easy**, **Hard** or **Custom**. Choose **Output** to save the charts in your library or download a pack.
 

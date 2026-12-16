@@ -29,7 +29,7 @@ dependencies = [
 [project.urls]
 Source = "https://github.com/adonis-singh/mapgen-4k"
 Weights = "https://huggingface.co/xdLawless/mapgen"
-Player = "https://mapgen.saru-precision.workers.dev"
+Player = "https://playmapgen.pages.dev"
 
 [project.scripts]
 mapgen = "mapgen.generate_v7:main"

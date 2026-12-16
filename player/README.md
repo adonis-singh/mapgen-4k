@@ -1,6 +1,6 @@
 # Mapgen player
 
-[Open the player](https://mapgen.saru-precision.workers.dev) · [Get the model on Hugging Face](https://huggingface.co/xdLawless/mapgen) · [Run the generator locally](https://github.com/adonis-singh/mapgen-4k#generate-charts-locally)
+[Open the player](https://playmapgen.pages.dev) · [Get the model on Hugging Face](https://huggingface.co/xdLawless/mapgen) · [Run the generator locally](https://github.com/adonis-singh/mapgen-4k#generate-charts-locally)
 
 Select a song and a difficulty. Press **Enter** to start, **A S K L** to play and **Escape** to pause. **Map Preview** plays the chart automatically. Use **F3** and **F4** to adjust scroll speed.
 
@@ -102,6 +102,23 @@ The [example systemd unit](server/mapgen-public.service) assumes Arch Linux, bub
 The queue permits six active requests, one per IP address and 120 submissions in 24 hours. The Worker uses a keyed IP digest for quotas. For links, only the video ID enters the queue. The downloader runs without account cookies. The Worker removes the input when the GPU host claims a job. The host deletes temporary files after processing. Results expire after import or 15 minutes. Cloudflare’s backup retention applies separately.
 
 Stop the outbound service to pause generation. New submissions close after 30 seconds without a heartbeat. If both services share one GPU, they must use the same lock.
+
+### Serve the player at a Pages address
+
+The hosted player uses a Cloudflare Pages project for the public address. Its [service binding](pages/wrangler.jsonc) forwards only the job routes to the generation Worker. Keep the GPU worker on its original queue origin.
+
+After deploying the Worker, set your project name and Worker service name in `pages/wrangler.jsonc`. From the player directory, run the commands below with an authenticated Wrangler CLI.
+
+```sh
+npm run build:public
+cd pages
+mkdir -p public
+cp -R ../dist-public/. public/
+cp _worker.js _routes.json public/
+wrangler pages deploy public --branch main
+```
+
+Browser storage belongs to each origin. Export maps from an old address before moving them to a new one.
 
 ## Credits
 
