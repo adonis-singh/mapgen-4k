@@ -1,8 +1,7 @@
 """FFmpeg stereo decoding shared by transcription, corpus features and generation."""
 import io
 import subprocess
-
-import numpy as np
+import threading
 
 
 def audio_payload(data: bytes):
@@ -25,8 +24,42 @@ def audio_payload(data: bytes):
     return data
 
 
+def start_decode(data: bytes):
+    """Spawn FFmpeg decoding in the background so it overlaps heavy Python/CUDA imports."""
+    payload = audio_payload(data)
+    proc = subprocess.Popen(
+        ["ffmpeg", "-nostdin", "-loglevel", "error", "-threads", "1",
+         "-i", "pipe:0", "-map", "0:a:0", "-ar", "44100", "-ac", "2",
+         "-f", "f32le", "-"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    box = {}
+
+    def _run():
+        try:
+            out, err = proc.communicate(payload)
+            box["out"] = out
+            box["err"] = err
+            box["rc"] = proc.returncode
+        except BaseException as exc:
+            box["exc"] = exc
+
+    thread = threading.Thread(target=_run, daemon=True)
+    thread.start()
+    return proc, thread, box
+
+
+def finish_decode(handle):
+    import numpy as np
+
+    proc, thread, box = handle
+    thread.join()
+    if "exc" in box:
+        raise box["exc"]
+    if box["rc"] != 0:
+        raise subprocess.CalledProcessError(box["rc"], proc.args, output=box["out"], stderr=box["err"])
+    return np.frombuffer(box["out"], "<f4").reshape(-1, 2).T.copy()
+
+
 def decode(data: bytes):
-    raw = subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-threads", "1",
-                          "-i", "pipe:0", "-map", "0:a:0", "-ar", "44100", "-ac", "2",
-                          "-f", "f32le", "-"], input=audio_payload(data), capture_output=True, check=True).stdout
-    return np.frombuffer(raw, "<f4").reshape(-1, 2).T.copy()
+    return finish_decode(start_decode(data))

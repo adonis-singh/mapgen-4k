@@ -6,7 +6,7 @@ from contextlib import nullcontext
 import torch
 from torch.nn import functional as F
 
-from .audio_v4 import STEM_NAMES, _get_demucs
+from .audio_v4 import STEM_NAMES, _get_demucs, load_demucs_model
 from .audio_v5 import _stems_to_feat_v5
 from .semitones import _cqt_25hz_gpu
 
@@ -29,10 +29,13 @@ def pooled(x, steps):
 
 
 class SpectralFeatures:
-    def __init__(self, device="cuda", chunks=2):
+    def __init__(self, device="cuda", chunks=2, *, preloaded_demucs=None):
         self.device = device
         self.chunks = chunks
-        self.demucs = _get_demucs(device).models[0]
+        if preloaded_demucs is not None:
+            self.demucs = load_demucs_model(device, preloaded_demucs)
+        else:
+            self.demucs = _get_demucs(device).models[0]
         self.order = [self.demucs.sources.index(n) for n in STEM_NAMES]
         self.seg = int(round(self.demucs.segment * self.demucs.samplerate))
         axis = torch.arange(self.seg, device=device, dtype=torch.float32)
@@ -102,7 +105,8 @@ class SpectralFeatures:
             dense = _stems_to_feat_v5(wave.mean(0), stems, self.device, return_device=True)
             steps = (len(dense) + 3) // 4
             fast = torch.cat((dense[:, :64], dense[:, 160:176]), dim=1)
-            mid = torch.cat((pooled(dense[:, 64:160], steps), _cqt_25hz_gpu(stems[3], steps, self.device),
-                             _cqt_25hz_gpu(stems[2], steps, self.device), pooled(dense[:, 176:188], steps)), dim=1)
+            cqts = _cqt_25hz_gpu(torch.stack((stems[3], stems[2])), steps, self.device)
+            mid = torch.cat((pooled(dense[:, 64:160], steps), cqts[0], cqts[1],
+                             pooled(dense[:, 176:188], steps)), dim=1)
             mix_features.append(tuple((a * 24).round_().clamp_(-127, 127).to(torch.int8) for a in (fast, mid)))
         return [(fast.cpu().numpy(), mid.cpu().numpy()) for fast, mid in mix_features]

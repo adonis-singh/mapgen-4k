@@ -30,8 +30,8 @@ class Reprises:
 
     def pattern(self, notes):
         # A chord counts as one onset, with an extra unit for each further key.
-        t = np.asarray(notes, np.int32).reshape(-1, 3)[:, 0]
-        return np.bincount(nearest(self.clock, t), minlength=len(self.clock)).astype(np.int8)
+        a = notes if isinstance(notes, np.ndarray) and notes.dtype == np.int32 and notes.ndim == 2 else np.asarray(notes, np.int32).reshape(-1, 3)
+        return np.bincount(nearest(self.clock, a[:, 0]), minlength=len(self.clock)).astype(np.int8)
 
     def score(self, notes):
         pattern = self.pattern(notes)
@@ -83,6 +83,7 @@ class PhrasePool:
         self.penalty = np.zeros(shape)
         self.cuts = np.zeros((n + 1, len(charts)), int)
         self.rows = []
+        self._arrs = []
         self.edges = np.zeros((n - 1, len(charts), len(charts)), np.float32)
         # At a seam we need the last two presses of each finger, plus release
         # deadlines and the earliest next row. No seam can cut a hold in half.
@@ -91,6 +92,7 @@ class PhrasePool:
         last_up = -np.full_like(start[..., 0], 1.0e8)
         for k, notes in enumerate(charts):
             x = np.asarray(notes, np.int32)
+            self._arrs.append(x)
             t, lane, up = x.T
             cuts = self.cuts[:, k] = np.searchsorted(t, bounds)
             rows, counts = np.unique(t, return_counts=True)
@@ -180,7 +182,7 @@ class PhrasePool:
             error[:,k] -= normal + .65*secondary
             # Use timing predictions for starts AND releases. Matching a
             # requested number of holds alone doesn't locate a sustained sound.
-            heads, _, tails = np.asarray(self.charts[k]).T
+            heads, _, tails = self._arrs[k].T
             sustained = tails > heads
             for times, prediction in ((heads[sustained], detail.hold), (tails[sustained], detail.release)):
                 at = nearest(detail.time, times)

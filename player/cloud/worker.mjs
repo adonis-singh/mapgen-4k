@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 import { DurableObject } from 'cloudflare:workers'
+export { SharedMaps } from './shares.mjs'
 import { videoId } from './youtube.mjs'
 
 const MiB = 1024 ** 2,
@@ -10,6 +11,7 @@ const gone = () => error(404, 'This job has expired.')
 const encoder = new TextEncoder()
 const key = () => crypto.randomUUID() + crypto.randomUUID()
 const methods = {
+  '/api/share': ['HEAD', 'GET', 'POST', 'DELETE'],
   '/api/jobs': ['POST'],
   '/api/jobs/status': ['GET', 'DELETE'],
   '/api/jobs/map.qp': ['GET'],
@@ -23,13 +25,14 @@ export default {
   async fetch(req, env) {
     const url = new URL(req.url)
     if (!methods[url.pathname]?.includes(req.method)) return gone()
+    const sharing = url.pathname === '/api/share'
     if (!env.GPU_KEY) return error(503, 'Generation is offline.')
     const gpu = url.pathname.startsWith('/api/gpu/')
     if (gpu) {
       const token = encoder.encode(req.headers.get('Authorization') ?? '')
       const secret = encoder.encode('Bearer ' + env.GPU_KEY)
       if (token.length !== secret.length || !crypto.subtle.timingSafeEqual(token, secret)) return gone()
-    } else if (req.method !== 'GET') {
+    } else if (req.method !== 'GET' && req.method !== 'HEAD') {
       if (req.headers.get('Origin') !== url.origin || req.headers.get('X-Mapgen') !== '1')
         return error(403, 'Use the Mapgen player.')
     }
@@ -39,20 +42,23 @@ export default {
       'Content-Length',
       'X-Mapgen-Title',
       'X-Mapgen-Job',
+      'X-Mapgen-Share',
+      'X-Mapgen-Revoke',
       'X-Lease',
       'X-Stage',
     ]) {
       if (req.headers.has(header)) headers.set(header, req.headers.get(header))
     }
     let video
-    if (url.pathname === '/api/jobs') {
+    if (url.pathname === '/api/jobs' || (sharing && req.method === 'POST')) {
       const ip = req.headers.get('CF-Connecting-IP')
       if (!ip) return error(403, 'Missing client address.')
       const digest = await crypto.subtle.digest('SHA-256', encoder.encode(env.GPU_KEY + '|' + ip))
       const owner = Array.from(new Uint8Array(digest)).join('.')
-      if (!(await env.ADMISSION.limit({ key: owner })).success) return error(429, 'Try again in one minute.')
+      const limiter = sharing ? env.SHARE_UPLOAD : env.ADMISSION
+      if (!(await limiter.limit({ key: owner })).success) return error(429, 'Try again in one minute.')
       headers.set('X-Owner', owner)
-      if (headers.get('Content-Type') === 'application/json') {
+      if (!sharing && headers.get('Content-Type') === 'application/json') {
         const length = Number(headers.get('Content-Length'))
         if (!length || length > 4096) return error(400, 'Enter a single video link.')
         const link = await req.json().catch(() => null)
@@ -63,7 +69,7 @@ export default {
         headers.set('X-Video', video)
       }
     }
-    const queue = env.QUEUE.getByName('mapgen')
+    const queue = sharing ? env.SHARES.getByName('links') : env.QUEUE.getByName('mapgen')
     const result = await queue.fetch(
       video ? new Request(req.url, { method: 'POST', headers }) : new Request(req, { headers }),
     )

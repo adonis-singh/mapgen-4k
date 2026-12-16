@@ -44,7 +44,7 @@ class CriticCharts(torch.utils.data.Dataset):
                     first=first, end=end, nbeat=np.int32(len(pulse)))
 
 
-def audio_context(b):
+def audio_context_base(b):
     frame = torch.minimum((b["grid"]/10).round().long().clamp_min(0), b["nframe"][:, None]-1)
     dyn = b["fast"][..., 64:].float().unflatten(-1, (4, 4))
     attack = b["flux"].float().amax(-1, keepdim=True).clamp_max(25)/6
@@ -57,9 +57,21 @@ def audio_context(b):
     index = torch.arange(frame.shape[1], device=frame.device)
     phase = torch.stack((index % 48 == 0, index % 12 == 0, index % 8 == 0), dim=-1).float()
     pulse = b["pulse"][..., 2:3].repeat_interleave(TICKS, 1)
-    q = (b["q"] / 20)[:, None, None].expand_as(pulse)
     return torch.cat((gather_rows(fast, frame), gather_rows(music, frame//4),
-                      phase[None].expand(len(frame), -1, -1), pulse, q), -1)
+                      phase[None].expand(len(frame), -1, -1), pulse), -1)
+
+
+def audio_context_for_q(base_context, q):
+    out = base_context.new_empty((*base_context.shape[:2], AUDIO_DIM))
+    out[..., :-1].copy_(base_context)
+    out[..., -1].fill_(float(q) / 20.0)
+    return out
+
+
+def audio_context(b):
+    base = audio_context_base(b)
+    q = (b["q"] / 20)[:, None, None].expand(len(base), base.shape[1], 1)
+    return torch.cat((base, q), -1)
 
 
 class Residual(nn.Module):

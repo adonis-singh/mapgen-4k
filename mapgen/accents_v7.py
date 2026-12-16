@@ -1,13 +1,11 @@
 """Frame-level acoustic evidence, independent of any proposed tempo or chart."""
 
 import numpy as np
-from scipy.signal import find_peaks
-from scipy.special import expit
-from scipy.ndimage import maximum_filter1d
 import torch
 from torch import nn
 from .events_v7 import nearest
 from .layers_v7 import CONTEXT
+from .signal_ops import expit, find_peaks_1d as find_peaks, maximum_filter1d
 from .train_layers_v7 import TemporalBlock
 
 WIDTH = 56
@@ -108,8 +106,12 @@ class Accents:
         musical = agreement(self.confidence * self.emphasis, placed, self.confidence * shared)
         return normal, musical
 
-    def score(self, notes):
-        times = np.unique(np.asarray(notes, np.int32).reshape(-1, 3)[:, 0])
+    def score(self, notes, *, press=None):
+        if press is None:
+            a = notes if isinstance(notes, np.ndarray) and notes.dtype == np.int32 and notes.ndim == 2 else np.asarray(notes, np.int32).reshape(-1, 3)
+            times = np.unique(a[:, 0])
+        else:
+            times = press
         normal, musical = self.match(times, np.array([0, len(self.salience) * 10]))
         return dict(acoustic_match=float(normal[0]), responsive_accents=float(musical[0]))
 

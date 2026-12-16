@@ -14,11 +14,9 @@ from urllib.request import urlopen
 import numpy as np
 import onnxruntime as ort
 import soxr
-from scipy import fft
-from scipy.ndimage import uniform_filter1d
-
 from .corpus_v7 import location, save_bytes
 from .decode_v7 import decode
+from .signal_ops import uniform_filter1d
 
 BASIC_PITCH = ("https://raw.githubusercontent.com/spotify/basic-pitch/"
                "fa5997af0a8210982619003269994a1be25eddf3/basic_pitch/saved_models/icassp_2022/nmp.onnx")
@@ -41,9 +39,9 @@ def basic_pitch(weights, threads=None):
     return ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
 
 
-def transcribe(mono, sr, weights, *, threads=None):
+def transcribe(mono, sr, weights, *, threads=None, mono_22k=None):
     """Pool notes by mean, attacks by max. Derive releases from consecutive sustain probabilities."""
-    x = soxr.resample(mono, sr, 22050)
+    x = soxr.resample(mono, sr, 22050) if mono_22k is None else mono_22k
     n, overlap, hop = 43844, 15, 43844 - 30 * 256
     frames = int(np.ceil(len(x) / hop))
     padded = np.pad(x, (overlap * 256, n))
@@ -66,19 +64,24 @@ def transcribe(mono, sr, weights, *, threads=None):
 
 
 def flux_200(mono, sr):
+    import torch
     x = soxr.resample(mono, sr, 16000)
     windows = np.lib.stride_tricks.sliding_window_view(np.pad(x, 256), 512)[::80]
     win = np.hanning(512).astype(np.float32)
     result = np.zeros(len(windows), dtype=np.float32)
     for i in range(2, len(windows), 4096):
-        spec = np.log1p(3 * np.abs(fft.rfft(windows[i-2:i+4096] * win)))
+        w = torch.from_numpy(windows[i-2:i+4096] * win)
+        spec = np.log1p(3 * torch.fft.rfft(w, dim=-1).abs().numpy())
         result[i:i+4096] = np.maximum(spec[2:] - spec[:-2], 0).mean(axis=-1)
     result = np.maximum(result - uniform_filter1d(result, 45), 0)
     return result / (uniform_filter1d(result, 400) + 0.1 * result.mean() + 1e-7)
 
 
-def extract_acoustics(mono, sr, weights):
-    return dict(piano=transcribe(mono, sr, weights), flux=flux_200(mono, sr).astype(np.float16))
+def extract_acoustics(mono, sr, weights, *, mono_22k=None, threads=None):
+    return dict(
+        piano=transcribe(mono, sr, weights, threads=threads, mono_22k=mono_22k),
+        flux=flux_200(mono, sr).astype(np.float16),
+    )
 
 
 def process(path):

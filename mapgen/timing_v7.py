@@ -2,11 +2,8 @@
 from __future__ import annotations
 
 import numpy as np
-from scipy import fft
-from scipy.ndimage import gaussian_filter1d, uniform_filter1d
-from scipy.signal import find_peaks, savgol_filter
-
 from .rhythm import timing_array
+from .signal_ops import find_peaks_1d as find_peaks, gaussian_filter1d, savgol_linear, uniform_filter1d
 
 TICKS = 48
 
@@ -58,8 +55,9 @@ def tempo_candidates(flux, count=6):
     x = np.asarray(flux, np.float32)
     if len(x) < 400 or np.ptp(x) < 1e-5:
         raise ValueError("No rhythmic signal")
+    import torch
     n_fft = max(2**20, 1 << (len(x) - 1).bit_length())
-    spectrum = np.abs(fft.rfft(x - x.mean(), n_fft))
+    spectrum = torch.fft.rfft(torch.from_numpy(x - x.mean()), n=n_fft).abs().numpy()
     grid = np.arange(75000, 240001, dtype=np.float64) / 1000
     scores = np.zeros_like(grid)
     for mult, weight in ((1, 1.), (2, .8), (4, .55), (8, .28)):
@@ -119,7 +117,7 @@ def variable_grid(beat, down, local_log_tempo, meter):
         raise ValueError("Disconnected tempo path")
     bar0 = max(range(meter), key=lambda i: down[ts[i::meter].astype(int)].sum())
     # Local linear smoothing removes frame jitter without bending constant-tempo runs.
-    ts = savgol_filter(ts, min(9, len(ts) - (len(ts)+1)%2), 1)
+    ts = savgol_linear(ts, min(9, len(ts) - (len(ts)+1)%2))
     # Simplify the time-vs-beat curve after smoothing.
     boundaries = {0, len(ts)-1}
     work = [(0, len(ts)-1)]

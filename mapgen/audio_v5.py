@@ -32,10 +32,9 @@ SLICE_STEM_MEL = slice(64, 160)
 SLICE_STEM_DYN = slice(160, 176)
 SLICE_CHROMA = slice(176, 188)
 
-_MIX_FB: torch.Tensor | None = None
-_MIX_WIN: torch.Tensor | None = None
-_HARM_CFB: torch.Tensor | None = None
-_HARM_WIN: torch.Tensor | None = None
+_MIX_FB_CACHE: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+_HARM_CFB_CACHE: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+_MEL_BINS_CACHE: dict[str, torch.Tensor] = {}
 
 
 def split_features_v5(feat: np.ndarray | torch.Tensor):
@@ -48,32 +47,36 @@ def split_features_v5(feat: np.ndarray | torch.Tensor):
     return mix, sm, sd, ch
 
 
-def _mix_mel_fb():
-    global _MIX_FB, _MIX_WIN
-    if _MIX_FB is None:
-        n_fft = 512
-        n_bins = n_fft // 2 + 1
-        freqs = np.linspace(0, SR / 2, n_bins)
-        mel_lo = 2595.0 * np.log10(1.0 + FMIN / 700.0)
-        mel_hi = 2595.0 * np.log10(1.0 + FMAX / 700.0)
-        pts = 700.0 * (10.0 ** (np.linspace(mel_lo, mel_hi, MIX_MELS + 2) / 2595.0) - 1.0)
-        fb = np.zeros((MIX_MELS, n_bins), dtype=np.float32)
-        for i in range(MIX_MELS):
-            lo, mid, hi = pts[i], pts[i + 1], pts[i + 2]
-            fb[i] = np.clip(
-                np.minimum((freqs - lo) / (mid - lo), (hi - freqs) / (hi - mid)), 0.0, None
-            )
-        _MIX_FB = torch.from_numpy(fb)
-        _MIX_WIN = torch.hann_window(n_fft)
-    return _MIX_FB, _MIX_WIN
+def _mix_mel_fb(device="cpu"):
+    key = str(device)
+    if key not in _MIX_FB_CACHE:
+        if "cpu" not in _MIX_FB_CACHE:
+            n_fft = 512
+            n_bins = n_fft // 2 + 1
+            freqs = np.linspace(0, SR / 2, n_bins)
+            mel_lo = 2595.0 * np.log10(1.0 + FMIN / 700.0)
+            mel_hi = 2595.0 * np.log10(1.0 + FMAX / 700.0)
+            pts = 700.0 * (10.0 ** (np.linspace(mel_lo, mel_hi, MIX_MELS + 2) / 2595.0) - 1.0)
+            fb = np.zeros((MIX_MELS, n_bins), dtype=np.float32)
+            for i in range(MIX_MELS):
+                lo, mid, hi = pts[i], pts[i + 1], pts[i + 2]
+                fb[i] = np.clip(
+                    np.minimum((freqs - lo) / (mid - lo), (hi - freqs) / (hi - mid)), 0.0, None
+                )
+            _MIX_FB_CACHE["cpu"] = (torch.from_numpy(fb), torch.hann_window(n_fft))
+        fb_c, win_c = _MIX_FB_CACHE["cpu"]
+        _MIX_FB_CACHE[key] = (fb_c.to(device), win_c.to(device))
+    return _MIX_FB_CACHE[key]
 
 
-def _harm_chroma_fb():
-    global _HARM_CFB, _HARM_WIN
-    if _HARM_CFB is None:
-        _HARM_CFB = _chroma_filterbank(4096)
-        _HARM_WIN = torch.hann_window(4096)
-    return _HARM_CFB, _HARM_WIN
+def _harm_chroma_fb(device="cpu"):
+    key = str(device)
+    if key not in _HARM_CFB_CACHE:
+        if "cpu" not in _HARM_CFB_CACHE:
+            _HARM_CFB_CACHE["cpu"] = (_chroma_filterbank(4096), torch.hann_window(4096))
+        fb_c, win_c = _HARM_CFB_CACHE["cpu"]
+        _HARM_CFB_CACHE[key] = (fb_c.to(device), win_c.to(device))
+    return _HARM_CFB_CACHE[key]
 
 
 def _build_chunks_for_song(wav_2d: np.ndarray, seg: int, stride: int):
@@ -98,9 +101,9 @@ def _build_chunks_for_song(wav_2d: np.ndarray, seg: int, stride: int):
 def mix_log_mel(mono_mix: torch.Tensor) -> torch.Tensor:
     """Normalized 64-band mix used for both model input and playtest scoring."""
     n_frames = mono_mix.numel() // HOP + 1
-    fb, win = _mix_mel_fb()
-    power = _stft_power(mono_mix, 512, win.to(mono_mix.device), n_frames)
-    mel = torch.log(fb.to(mono_mix.device) @ power.T + 1e-5).T
+    fb, win = _mix_mel_fb(mono_mix.device)
+    power = _stft_power(mono_mix, 512, win, n_frames)
+    mel = torch.log(fb @ power.T + 1e-5).T
     return (mel - mel.mean()) / (mel.std(unbiased=False) + 1e-5)
 
 
@@ -117,20 +120,34 @@ def _stems_to_feat_v5(
     # 1. Sharp 64-bin mix log-mel (n_fft=512 -> 11.6 ms window)
     out[:, SLICE_MIX] = mix_log_mel(mono_mix)
 
-    # 2. Per-stem 24-bin log-mel + 4 dynamics (energy, flux, 2s riser slope, spectral centroid)
-    s_fb, s_win = _stem_mel_fb(2048)
-    s_fb = s_fb.to(device)
-    s_win = s_win.to(device)
-    mel_bins = torch.linspace(0.0, 1.0, STEM_MELS, device=device)
+    # 2. Per-stem 24-bin log-mel + 4 dynamics (batched STFT across all 4 stems)
+    s_fb, s_win = _stem_mel_fb(2048, device)
+    dev_key = str(device)
+    if dev_key not in _MEL_BINS_CACHE:
+        _MEL_BINS_CACHE[dev_key] = torch.linspace(0.0, 1.0, STEM_MELS, device=device)
+    mel_bins = _MEL_BINS_CACHE[dev_key]
+
+    pad = 1024
+    mode = "constant" if stems_mono.shape[1] <= pad else "reflect"
+    padded = F.pad(stems_mono.unsqueeze(0), (pad, pad), mode=mode).squeeze(0)
+    m_all = torch.empty(N_STEMS, STEM_MELS, n_frames, device=device, dtype=torch.float32)
+    e_all = torch.empty(N_STEMS, n_frames, device=device, dtype=torch.float32)
+    for first in range(0, n_frames, 2000):
+        count = min(2000, n_frames - first)
+        seg = padded[:, first * HOP : (first + count - 1) * HOP + 2048]
+        spec = torch.stft(seg, 2048, hop_length=HOP, window=s_win, center=False, return_complex=True)
+        pwr = spec.abs().square()  # [4, 1025, count]
+        m_all[:, :, first : first + count] = torch.matmul(s_fb, pwr)
+        e_all[:, first : first + count] = torch.log(pwr.mean(dim=1) + 1e-7)
+    del padded
 
     for s_idx in range(N_STEMS):
-        pwr = _stft_power(stems_mono[s_idx], 2048, s_win, n_frames)
-        m = s_fb @ pwr.T
-        lm = torch.log(m + 1e-5).T
+        m = m_all[s_idx]  # [24, T]
+        lm = torch.log(m + 1e-5).T  # [T, 24]
         lm_norm = (lm - lm.mean()) / (lm.std(unbiased=False) + 1e-5)
         out[:, 64 + s_idx * STEM_MELS : 64 + (s_idx + 1) * STEM_MELS] = lm_norm
 
-        e = torch.log(pwr.mean(dim=-1) + 1e-7)
+        e = e_all[s_idx]
         e_norm = (e - e.mean()) / (e.std(unbiased=False) + 1e-5)
 
         flux = F.relu(lm_norm[1:] - lm_norm[:-1]).mean(dim=-1)
@@ -153,12 +170,13 @@ def _stems_to_feat_v5(
         out[:, base + 1] = flux_norm
         out[:, base + 2] = riser
         out[:, base + 3] = cent_norm
+    del m_all, e_all
 
     # 3. Clean drum-free harmonic chroma (bass + other + vocals)
     harm = stems_mono[1] + stems_mono[2] + stems_mono[3]
-    cfb, cwin = _harm_chroma_fb()
-    h_pwr = _stft_power(harm, 4096, cwin.to(device), n_frames)
-    ch = torch.log1p(100.0 * (cfb.to(device) @ h_pwr.T)).T
+    cfb, cwin = _harm_chroma_fb(device)
+    h_pwr = _stft_power(harm, 4096, cwin, n_frames)
+    ch = torch.log1p(100.0 * (cfb @ h_pwr.T)).T
     ch = ch / (ch.norm(dim=-1, keepdim=True) + 1e-5)
     out[:, SLICE_CHROMA] = ch
 

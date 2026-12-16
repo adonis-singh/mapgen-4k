@@ -15,9 +15,8 @@ STEM_MELS = 24
 STEM_DYN_DIM = 4  # [log_energy, flux, 2s_riser_slope, spectral_centroid]
 
 _DEMUCS_MODEL = None
-_STEM_FB: dict[int, torch.Tensor] = {}
-_STEM_WIN: dict[int, torch.Tensor] = {}
-_HARM_CHROMA_FB: dict[int, torch.Tensor] = {}
+_STEM_FB: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]] = {}
+_HARM_CHROMA_FB: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]] = {}
 
 
 def load_audio_stereo(path) -> np.ndarray:
@@ -34,13 +33,127 @@ def load_audio_stereo(path) -> np.ndarray:
     return np.ascontiguousarray(x.T, dtype=np.float32)
 
 
+def _fast_mha_sdpa(mha, q, k, v):
+    B, Tq, C = q.shape
+    Tk = k.shape[1]
+    H = mha.num_heads
+    D = C // H
+    w, b = mha.in_proj_weight, mha.in_proj_bias
+    qb, kb, vb = q.to(w.dtype), k.to(w.dtype), v.to(w.dtype)
+    if q is k and k is v:
+        qh, kh, vh = F.linear(qb, w, b).view(B, Tq, 3, H, D).permute(2, 0, 3, 1, 4).unbind(0)
+    else:
+        wq, wk, wv = w.chunk(3, dim=0)
+        bq, bk, bv = b.chunk(3, dim=0) if b is not None else (None, None, None)
+        qh = F.linear(qb, wq, bq).view(B, Tq, H, D).transpose(1, 2)
+        kh = F.linear(kb, wk, bk).view(B, Tk, H, D).transpose(1, 2)
+        vh = F.linear(vb, wv, bv).view(B, Tk, H, D).transpose(1, 2)
+    out = F.scaled_dot_product_attention(qh, kh, vh).transpose(1, 2).reshape(B, Tq, C)
+    return F.linear(out, mha.out_proj.weight, mha.out_proj.bias)
+
+
+def _optimize_htdemucs_cuda(dm):
+    """Enable direct BF16 SDPA, cached positional encodings, cached STFT window, and NHWC 2D convs."""
+    from einops import rearrange
+    from demucs.transformer import create_2d_sin_embedding
+
+    for m in dm.modules():
+        if isinstance(m, (torch.nn.Conv1d, torch.nn.Conv2d, torch.nn.ConvTranspose1d,
+                          torch.nn.ConvTranspose2d, torch.nn.Linear, torch.nn.MultiheadAttention)):
+            m.to(torch.bfloat16)
+        if isinstance(m, (torch.nn.Conv2d, torch.nn.ConvTranspose2d)):
+            m.to(memory_format=torch.channels_last)
+
+    orig_mag = dm._magnitude
+    dm._magnitude = lambda z: orig_mag(z).to(memory_format=torch.channels_last)
+
+    ct = dm.crosstransformer
+    if ct is not None:
+        pos_cache = {}
+        for layer in list(ct.layers) + list(ct.layers_t):
+            if hasattr(layer, "self_attn"):
+                layer._sa_block = (
+                    lambda mha: lambda x, attn_mask=None, key_padding_mask=None, is_causal=False:
+                        _fast_mha_sdpa(mha, x, x, x)
+                )(layer.self_attn)
+            if hasattr(layer, "cross_attn"):
+                layer._ca_block = (
+                    lambda mha: lambda q, k, attn_mask=None: _fast_mha_sdpa(mha, q, k, k)
+                )(layer.cross_attn)
+
+        def fast_ct_fwd(x, xt):
+            B, C, Fr, T1 = x.shape
+            k2 = ("2d", C, Fr, T1, x.device)
+            if k2 not in pos_cache:
+                pe = create_2d_sin_embedding(C, Fr, T1, x.device, ct.max_period)
+                pos_cache[k2] = rearrange(pe, "b c fr t1 -> b (t1 fr) c") * ct.weight_pos_embed
+            x = rearrange(x, "b c fr t1 -> b (t1 fr) c")
+            x = ct.norm_in(x) + pos_cache[k2]
+            B, C, T2 = xt.shape
+            xt = rearrange(xt, "b c t2 -> b t2 c")
+            k1 = ("1d", T2, C, x.device)
+            if k1 not in pos_cache:
+                pe1 = ct._get_pos_embedding(T2, 1, C, x.device)
+                pos_cache[k1] = rearrange(pe1, "t2 b c -> b t2 c") * ct.weight_pos_embed
+            xt = ct.norm_in_t(xt) + pos_cache[k1]
+            for idx in range(ct.num_layers):
+                if idx % 2 == ct.classic_parity:
+                    x = ct.layers[idx](x)
+                    xt = ct.layers_t[idx](xt)
+                else:
+                    old_x = x
+                    x = ct.layers[idx](x, xt)
+                    xt = ct.layers_t[idx](xt, old_x)
+            return rearrange(x, "b (t1 fr) c -> b c fr t1", t1=T1), rearrange(xt, "b t2 c -> b c t2")
+
+        ct.forward = fast_ct_fwd
+    return dm
+
+
+def preload_demucs_cpu():
+    """Load HTDemucs safetensors + meta shell on CPU so GPU transfer is instant when BeatPrior finishes."""
+    import json
+    import yaml
+    from huggingface_hub import hf_hub_download
+    from safetensors import safe_open
+    from demucs.hf import _decode_json, _unflatten_state
+    from demucs.htdemucs import HTDemucs
+    from .init_v7 import skip_param_init
+
+    repo_id = "adefossez/HTDemucs"
+    with open(hf_hub_download(repo_id, "htdemucs.yaml")) as f:
+        bag = yaml.safe_load(f)
+    st_path = hf_hub_download(repo_id, f"{bag['models'][0]}.safetensors")
+    with safe_open(str(st_path), framework="pt", device="cpu") as sf:
+        meta = sf.metadata()
+        tensors = {k: sf.get_tensor(k) for k in sf.keys()}
+    args = _decode_json(json.loads(meta["args"]))
+    kwargs = _decode_json(json.loads(meta["kwargs"]))
+    state = _unflatten_state(tensors, json.loads(meta["structure"])) if "structure" in meta else tensors
+    with skip_param_init():
+        dm = HTDemucs(*args, **kwargs)
+    return dm, state
+
+
+def load_demucs_model(device: str, preloaded=None):
+    """Materialize HTDemucs directly onto `device` with BF16/NHWC/SDPA inference optimizations on CUDA."""
+    dm, state = preload_demucs_cpu() if preloaded is None else preloaded
+    target = torch.device(device)
+    is_cuda = target.type == "cuda"
+    gpu_state = {k: v.to(device=target, non_blocking=is_cuda).float() for k, v in state.items()}
+    dm.load_state_dict(gpu_state, assign=True)
+    dm.to(device=target).eval().requires_grad_(False)
+    if is_cuda:
+        _optimize_htdemucs_cuda(dm)
+    return dm
+
+
 def _get_demucs(device: str):
     global _DEMUCS_MODEL
     if _DEMUCS_MODEL is None:
-        from demucs.pretrained import get_model
-
-        _DEMUCS_MODEL = get_model("htdemucs").eval()
-    return _DEMUCS_MODEL.to(device)
+        from demucs.apply import BagOfModels
+        _DEMUCS_MODEL = BagOfModels([load_demucs_model(device)])
+    return _DEMUCS_MODEL
 
 
 def release_demucs():
@@ -48,22 +161,26 @@ def release_demucs():
     _DEMUCS_MODEL = None
 
 
-def _stem_mel_fb(n_fft: int = 2048) -> torch.Tensor:
-    if n_fft not in _STEM_FB:
-        n_bins = n_fft // 2 + 1
-        freqs = np.linspace(0, SR / 2, n_bins)
-        mel_lo = 2595.0 * np.log10(1.0 + FMIN / 700.0)
-        mel_hi = 2595.0 * np.log10(1.0 + FMAX / 700.0)
-        pts = 700.0 * (10.0 ** (np.linspace(mel_lo, mel_hi, STEM_MELS + 2) / 2595.0) - 1.0)
-        fb = np.zeros((STEM_MELS, n_bins), dtype=np.float32)
-        for i in range(STEM_MELS):
-            lo, mid, hi = pts[i], pts[i + 1], pts[i + 2]
-            fb[i] = np.clip(
-                np.minimum((freqs - lo) / (mid - lo), (hi - freqs) / (hi - mid)), 0.0, None
-            )
-        _STEM_FB[n_fft] = torch.from_numpy(fb)
-        _STEM_WIN[n_fft] = torch.hann_window(n_fft)
-    return _STEM_FB[n_fft], _STEM_WIN[n_fft]
+def _stem_mel_fb(n_fft: int = 2048, device: str = "cpu") -> tuple[torch.Tensor, torch.Tensor]:
+    key = (n_fft, str(device))
+    if key not in _STEM_FB:
+        cpu_key = (n_fft, "cpu")
+        if cpu_key not in _STEM_FB:
+            n_bins = n_fft // 2 + 1
+            freqs = np.linspace(0, SR / 2, n_bins)
+            mel_lo = 2595.0 * np.log10(1.0 + FMIN / 700.0)
+            mel_hi = 2595.0 * np.log10(1.0 + FMAX / 700.0)
+            pts = 700.0 * (10.0 ** (np.linspace(mel_lo, mel_hi, STEM_MELS + 2) / 2595.0) - 1.0)
+            fb = np.zeros((STEM_MELS, n_bins), dtype=np.float32)
+            for i in range(STEM_MELS):
+                lo, mid, hi = pts[i], pts[i + 1], pts[i + 2]
+                fb[i] = np.clip(
+                    np.minimum((freqs - lo) / (mid - lo), (hi - freqs) / (hi - mid)), 0.0, None
+                )
+            _STEM_FB[cpu_key] = (torch.from_numpy(fb), torch.hann_window(n_fft))
+        fb_c, win_c = _STEM_FB[cpu_key]
+        _STEM_FB[key] = (fb_c.to(device), win_c.to(device))
+    return _STEM_FB[key]
 
 
 def _stft_power(mono_t: torch.Tensor, n_fft: int, win: torch.Tensor, n_frames: int) -> torch.Tensor:
@@ -158,10 +275,10 @@ def extract_stem_features(
 
     # Clean drum-free harmonic chroma from bass + other + vocals
     harm_mono = stems_mono[1] + stems_mono[2] + stems_mono[3]
-    if 4096 not in _HARM_CHROMA_FB:
-        _HARM_CHROMA_FB[4096] = _chroma_filterbank(4096)
-    cfb = _HARM_CHROMA_FB[4096].to(device)
-    h_win = torch.hann_window(4096, device=device)
+    ckey = (4096, str(device))
+    if ckey not in _HARM_CHROMA_FB:
+        _HARM_CHROMA_FB[ckey] = (_chroma_filterbank(4096).to(device), torch.hann_window(4096, device=device))
+    cfb, h_win = _HARM_CHROMA_FB[ckey]
     h_pwr = _stft_power(harm_mono, 4096, h_win, n_frames)
     ch = torch.log1p(100.0 * (cfb @ h_pwr.T)).T  # [T, 12]
     ch = ch / (ch.norm(dim=-1, keepdim=True) + 1e-5)

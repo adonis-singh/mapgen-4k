@@ -7,27 +7,33 @@ from pathlib import Path
 import sys
 import time
 
-import torch
-
-from .export import write_mapset
-from .generate_v7 import DEFAULT_SEED, chart_diffs, extract_audio, load_generator, preload_generator
+from .decode_v7 import finish_decode, start_decode
 
 
-def run(request):
-    torch.cuda.set_per_process_memory_fraction(request["gpu_fraction"])
-    torch.manual_seed(DEFAULT_SEED)
+def run(request, *, decode_handle=None):
     start = time.monotonic()
+    song = Path("audio.mp3")
+    if decode_handle is None:
+        decode_handle = start_decode(song.read_bytes())
 
     def progress(stage):
         print(json.dumps({"stage": stage, "elapsed": round(time.monotonic() - start, 1)}), flush=True)
 
-    song = Path("audio.mp3")
     progress("Separating instruments and finding beats")
+    import torch
+    from .export import write_mapset
+    from .generate_v7 import DEFAULT_SEED, chart_diffs, extract_audio, load_generator, preload_generator
+
+    torch.cuda.set_per_process_memory_fraction(request["gpu_fraction"])
+    torch.manual_seed(DEFAULT_SEED)
+
     ckpt = Path(request["checkpoint"])
     levels = request["levels"]
+    stereo = finish_decode(decode_handle)
     audio, preloaded = extract_audio(song, Path(request["weights"]),
                                      on_cpu_done=lambda: preload_generator(ckpt),
-                                     recognize=isinstance(levels, str), progress=progress)
+                                     recognize=isinstance(levels, str), progress=progress,
+                                     stereo=stereo)
     progress("Planning patterns")
     generator = load_generator(ckpt, group=4, preloaded=preloaded)
     generator.song(audio)
@@ -52,4 +58,6 @@ def run(request):
 
 
 if __name__ == "__main__":
-    run(json.load(sys.stdin))
+    _song = Path("audio.mp3")
+    _handle = start_decode(_song.read_bytes()) if _song.is_file() else None
+    run(json.load(sys.stdin), decode_handle=_handle)

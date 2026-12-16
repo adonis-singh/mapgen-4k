@@ -56,7 +56,7 @@ function check(label:string,value:boolean,update:(v:boolean)=>void){
   row(label,input)
   return input
 }
-function begin(title:string){
+export function begin(title:string){
   dispose()
   panel.classList.remove('settings')
   controls=root

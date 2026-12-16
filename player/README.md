@@ -12,6 +12,14 @@ The hosted player accepts songs from 10 seconds to 5 minutes, files up to 12 MiB
 
 The browser stores your library, scores, skins and settings on this device. Clearing site data removes them. Download any packs you want to keep. Every exported pack includes its audio.
 
+## Share a generated map
+
+On the public player, select a generated map and a difficulty. Choose **Share → Create link → Copy link**. Anyone with the link can add the audio and all difficulties to their library. The player selects the difficulty you shared. Only share audio you have permission to distribute.
+
+Links expire after seven days. Use **Share → Revoke link** on the original browser to stop new downloads. Revoking a link leaves previously saved copies intact. Clearing site data removes your ability to revoke links.
+
+The Worker stores shared packs separately from the generation queue. It accepts Mapgen 4-key packs up to 12 MiB with up to three difficulties. Storage is capped at 768 MiB with ten upload attempts per IP per hour. Sharing and opening links do not use the GPU.
+
 ## Import and export
 
 **Import maps** opens Quaver packs (`.qp`), osu!mania beatmap sets (`.osz`) and StepMania dance-single charts (`.sm` with audio in a ZIP). For loose files, select one song’s chart, audio and optional background together.
@@ -105,7 +113,7 @@ Stop the outbound service to pause generation. New submissions close after 30 se
 
 ### Serve the player at a Pages address
 
-The hosted player uses a Cloudflare Pages project for the public address. Its [service binding](pages/wrangler.jsonc) forwards only the job routes to the generation Worker. Keep the GPU worker on its original queue origin.
+The hosted player uses a Cloudflare Pages project for the public address. Its [service binding](pages/wrangler.jsonc) forwards only the job and map sharing routes to the generation Worker. Keep the GPU worker on its original queue origin.
 
 After deploying the Worker, set your project name and Worker service name in `pages/wrangler.jsonc`. From the player directory, run the commands below with an authenticated Wrangler CLI.
 

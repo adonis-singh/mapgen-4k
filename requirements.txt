@@ -1,5 +1,5 @@
 # Install PyTorch first for your GPU or CPU: https://pytorch.org/get-started/locally/
-demucs>=4.0.0
+demucs==4.1.0
 einops
 mutagen
 numpy>=2

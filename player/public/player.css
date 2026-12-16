@@ -433,8 +433,8 @@ body.imported #judgements b{font-size:1.8vh}
 }
 
 #sleeve{width:min(100%,42vh);height:auto;max-height:100%;min-height:0;object-fit:contain;object-position:top left;align-self:start;filter:drop-shadow(0 10px 24px #0005)}
-#download{align-self:center;gap:.45em;padding:.35em .6em;font-weight:600;color:var(--blue);border-radius:4px}
-#download:hover{color:white;background:#ffffff16}
+:is(#download,#share){align-self:center;gap:.45em;padding:.35em .6em;font-weight:600;color:var(--blue);border-radius:4px}
+:is(#download,#share):hover{color:white;background:#ffffff16}
 #content .export-title{overflow-wrap:anywhere;color:#f8fbff;font-weight:620;font-size:1.13em}
 .export-list{display:grid;gap:8px}
 #content .export-format{justify-content:flex-start;padding:1em;gap:.8em}
@@ -445,7 +445,18 @@ body.imported #judgements b{font-size:1.8vh}
 @media(max-width:700px){
   #sleeve{display:none}
   #playerStrip{gap:.42em;padding:0 .55em}
-  #download{padding:.32em;font-size:12px}
-  #download span{display:none}
+  :is(#download,#share){padding:.32em;font-size:12px}
+  :is(#download,#share) span{display:none}
   #playerStrip input{min-width:0}
+}
+
+#content .share-url{width:100%;padding:.75em .85em;border:1px solid #49596e;background:#101521;color:#d9f3ff;border-radius:4px;font:inherit;min-width:0}
+#content .share-url:focus{outline:2px solid var(--blue);outline-offset:1px}
+#content .share-caption{margin:-.6em 0 1.25em;font-size:.95em}
+#content .actions .revoke{color:#ffa5af}
+#content .share-message{color:#ffb6bf;overflow-wrap:anywhere}
+#content .share-message:empty{display:none}
+@media(min-width:701px) and (max-width:1050px){
+  #playerStrip{gap:.4em;padding:0 .55em}
+  #playerStrip :is(#download,#share) span{display:none}
 }

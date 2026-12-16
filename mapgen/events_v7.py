@@ -1,7 +1,6 @@
 """Sparse, simultaneous tap/down/up events on an elastic 1/48-beat clock."""
 from __future__ import annotations
 
-import bisect
 from dataclasses import dataclass
 
 import numpy as np
@@ -65,51 +64,19 @@ def limits(clock, duration):
 
 def encode(notes, clock, duration):
     """Project training labels onto the playable set; never overwrite the reference notes."""
+    from .rating_v7 import _native_lib
     first, end = limits(clock, duration)
-    finish = int(round(clock[end-1]))
-    rows, onsets = {}, []
-    holds = []
-    following = [10**9] * 4
-    heads = []
-    for t, lane, tail in sorted(np.asarray(notes).tolist()):
-        t, lane, tail = int(t), int(lane), int(tail)
-        if t < 0 or t > duration:
-            continue
-        if not onsets or t - onsets[-1] >= ROW_GAP:
-            onsets.append(t)
-            rows[t] = 0
-        start = onsets[-1]
-        if rows[start] & (3 << (2 * lane)):
-            continue
-        rows[start] |= TAP << (2 * lane)
-        heads.append((start, lane, tail))
-    for start, lane, tail in reversed(heads):
-        latest = min(finish, following[lane] - GAP)
-        following[lane] = start
-        if tail > start and latest >= start + GAP:
-            holds.append((min(tail, latest), start, latest, lane))
-    # Prefer an exact chord boundary over a nearly coincident release in another lane.
-    times = onsets.copy()
-    for desired, start, latest, lane in sorted(holds):
-        lo = start + GAP
-        desired = max(lo, desired)
-        i = bisect.bisect_left(times, desired)
-        left = times[i - 1] if i else -10**9
-        right = times[i] if i < len(times) else 10**9
-        options = [t for t in (left, right) if lo <= t <= latest and abs(t - desired) < ROW_GAP]
-        if options:
-            t = min(options, key=lambda x: abs(x - desired))
-        elif max(lo, left + ROW_GAP) <= min(latest, right - ROW_GAP):
-            t = max(lo, left + ROW_GAP, min(desired, latest, right - ROW_GAP))
-            times.insert(i, t)
-            rows[t] = 0
-        else:
-            continue
-        rows[start] += (DOWN - TAP) << (2 * lane)
-        rows[t] |= UP << (2 * lane)
-    ms = np.asarray(times, dtype=np.int32)
+    a = np.ascontiguousarray(notes, dtype=np.int32).reshape(-1, 3)
+    n = len(a)
+    if not n:
+        return Events(np.empty(0, np.int32), np.empty(0, np.int16), np.empty(0, np.int32))
+    finish = int(round(clock[end - 1]))
+    out_ms = np.empty(2 * n, np.int32)
+    out_tok = np.empty(2 * n, np.int16)
+    count = _native_lib().encode_notes(a.ctypes.data, n, int(duration), finish, out_ms.ctypes.data, out_tok.ctypes.data)
+    ms = out_ms[:count].copy()
+    tokens = out_tok[:count].copy()
     ticks = nearest(clock, ms).clip(first, end - 1).astype(np.int32)
-    tokens = np.array([rows[t] for t in times], np.int16)
     if np.any(np.diff(ticks) <= 0):
         raise ValueError("event order cannot be represented by this timing")
     return Events(ticks, tokens, ms)

@@ -2,13 +2,10 @@
 from __future__ import annotations
 
 import numpy as np
-from scipy.ndimage import maximum_filter1d, minimum_filter1d, uniform_filter1d
-from scipy.signal import find_peaks
-from scipy.special import expit
-
 from .events_v7 import FAST_REPEAT_MS, GAP, GRID_POS_WEIGHTS, nearest
 from .layers_v7 import STEP, TRIPLE_METER
 from .rating_v7 import rating_profile
+from .signal_ops import expit, find_peaks_1d as find_peaks, maximum_filter1d, minimum_filter1d, uniform_filter1d
 from .timing_v7 import TICKS
 
 
@@ -59,7 +56,8 @@ class GridEvidence:
         return float(2*hits / max(1., mass[-1] + len(times)))
 
     def score(self, notes):
-        t, _, end = np.asarray(notes, np.int32).reshape(-1, 3).T
+        a = notes if isinstance(notes, np.ndarray) and notes.dtype == np.int32 and notes.ndim == 2 else np.asarray(notes, np.int32).reshape(-1, 3)
+        t, _, end = a.T
         held = end > t
         return dict(onset_match=self.match(t, 0), hold_match=self.match(t[held], 1),
                     release_match=self.match(end[held], 2))
@@ -118,9 +116,12 @@ class LayerEvidence:
                         + 5. * self.exposed + 1.2 * self.response)
         return bias
 
-    def match(self, notes):
-        t = np.asarray(notes, np.int32).reshape(-1, 3)[:, 0]
-        press, counts = np.unique(t, return_counts=True)
+    def match(self, notes, *, press_counts=None):
+        if press_counts is not None:
+            press, counts = press_counts
+        else:
+            a = notes if isinstance(notes, np.ndarray) and notes.dtype == np.int32 and notes.ndim == 2 else np.asarray(notes, np.int32).reshape(-1, 3)
+            press, counts = np.unique(a[:, 0], return_counts=True)
         matched = np.zeros(len(self.time), bool)
         if len(press):
             slot = nearest(self.time, press)
@@ -225,6 +226,16 @@ class ArticulationEvidence:
         self.row = self.weak * (7.5*support - 2.6 - 4.2*self.sustain*(1.-support))
         self.hold = self.weak * (2.25*self.sustain + 3.1*lift - 1.6).clip(-1.6, 2.4)
         self.pitch_sum = np.vstack((np.zeros((1, 88)), np.cumsum(keys, axis=0, dtype=np.float64)))
+        n = len(self.rest)
+        self._rest_prefix = np.empty(n + 1, np.int64)
+        self._rest_prefix[0] = 0
+        np.cumsum(self.rest, out=self._rest_prefix[1:])
+        self._qs_prefix = np.empty(n + 1, np.float64)
+        self._qs_prefix[0] = 0.0
+        np.cumsum(self.quiet * self.sustain * (~self.rest), dtype=np.float64, out=self._qs_prefix[1:])
+        self._quiet_prefix = np.empty(n + 1, np.float64)
+        self._quiet_prefix[0] = 0.0
+        np.cumsum(self.quiet, dtype=np.float64, out=self._quiet_prefix[1:])
 
     def guide(self, q):
         # More difficult charts can follow subtler attacks, including those
@@ -235,27 +246,46 @@ class ArticulationEvidence:
 
     def score(self, notes):
         """Score the whole held interval, counting overlapping coverage once."""
-        t, _, end = np.asarray(notes, np.int32).reshape(-1, 3).T
+        a = notes if isinstance(notes, np.ndarray) and notes.dtype == np.int32 and notes.ndim == 2 else np.asarray(notes, np.int32).reshape(-1, 3)
+        t, _, end = a.T
+        n_frames = len(self.rest)
         held = end > t
-        heads = (t//10).clip(0, len(self.rest)-1)
-        tails = (end[held]//10).clip(0, len(self.rest)-1)
-        delta = np.zeros(len(self.rest), np.int32)
-        np.add.at(delta, heads[held], 1)
-        np.add.at(delta, tails, -1)
-        count = np.cumsum(delta)
-        cost = .15*self.rest[heads].sum() + .025*count[self.rest].sum()
-        # Penalize repeated starts on a continuous sound. Reward tracking
-        # it with one lane, with no extra credit for stacking more holds.
-        covered = (count > 0) * self.quiet * self.sustain * ~self.rest
-        # A long run of unrelated pitches should not reward a single long hold.
-        a = heads[held]//4
-        b = (tails+3)//4
-        confidence = (self.pitch_sum[b]-self.pitch_sum[a]).max(axis=1)/np.maximum(1, b-a)
-        unsupported = ((.40-confidence)/.40).clip(0., 1.)
-        cost += .012*np.sum(unsupported * self.weak[heads[held]] * (tails-heads[held]))
-        cost += 5.*self.unsupported[heads].sum()/(len(self.rest)/100)
-        cost += 9.*np.mean(np.maximum(0, count-1)*self.quiet)
-        return float(16.*covered.mean() - cost)
+        heads = (t // 10).clip(0, n_frames - 1)
+        h_heads = heads[held]
+        tails = (end[held] // 10).clip(0, n_frames - 1)
+        cost = 0.15 * float(self.rest[heads].sum())
+        covered_sum = 0.0
+        if len(h_heads):
+            ev_pos = np.concatenate((h_heads, tails))
+            ev_del = np.empty(len(ev_pos), np.int32)
+            ev_del[: len(h_heads)] = 1
+            ev_del[len(h_heads) :] = -1
+            order = np.argsort(ev_pos, kind="mergesort")
+            ev_pos = ev_pos[order]
+            ev_del = ev_del[order]
+            last_of_group = np.empty(len(ev_pos), dtype=bool)
+            last_of_group[:-1] = ev_pos[:-1] != ev_pos[1:]
+            last_of_group[-1] = True
+            cnt = np.cumsum(ev_del)[last_of_group]
+            pos = ev_pos[last_of_group]
+            if len(pos) > 1:
+                p0, p1, c = pos[:-1], pos[1:], cnt[:-1]
+                pos_mask = c > 0
+                if np.any(pos_mask):
+                    pa, pb, cp = p0[pos_mask], p1[pos_mask], c[pos_mask]
+                    cost += 0.025 * float(np.dot(cp, self._rest_prefix[pb] - self._rest_prefix[pa]))
+                    covered_sum = float((self._qs_prefix[pb] - self._qs_prefix[pa]).sum())
+                ov_mask = c > 1
+                if np.any(ov_mask):
+                    oa, ob, co = p0[ov_mask], p1[ov_mask], c[ov_mask] - 1
+                    cost += 9.0 * float(np.dot(co, self._quiet_prefix[ob] - self._quiet_prefix[oa])) / n_frames
+            ai = h_heads // 4
+            bi = (tails + 3) // 4
+            confidence = (self.pitch_sum[bi] - self.pitch_sum[ai]).max(axis=1) / np.maximum(1, bi - ai)
+            unsupported = ((0.40 - confidence) / 0.40).clip(0.0, 1.0)
+            cost += 0.012 * float(np.sum(unsupported * self.weak[h_heads] * (tails - h_heads)))
+        cost += 5.0 * float(self.unsupported[heads].sum()) / (n_frames / 100)
+        return float(16.0 * (covered_sum / n_frames) - cost)
 
 
 def coverage_deadlines(grid, audio):
@@ -322,12 +352,15 @@ def phrase_pressure(press, counts, centres, active):
     return np.where(live.min(1) >= 1.8, np.maximum(0., rise), 0.)
 
 
-def measure(notes, evidence, grid, *, profile=False, divisions=None):
-    a = np.asarray(notes, np.int32).reshape(-1, 3)
+def measure(notes, evidence, grid, *, profile=False, divisions=None, press_info=None):
+    a = notes if isinstance(notes, np.ndarray) and notes.dtype == np.int32 and notes.ndim == 2 else np.asarray(notes, np.int32).reshape(-1, 3)
     t, lanes, tail = a.T
     duration = evidence["duration"]
     overall, window_start, windows = rating_profile(a)
-    press, groups, counts = np.unique(t, return_inverse=True, return_counts=True)
+    if press_info is not None:
+        press, groups, counts = press_info
+    else:
+        press, groups, counts = np.unique(t, return_inverse=True, return_counts=True)
     hold = tail > t
     n = max(1, len(t))
     rows = max(1, len(press))

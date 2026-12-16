@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mapgen"
-version = "0.8.1"
+version = "0.8.2"
 description = "Audio-to-4K rhythm-game chart generator for osu!mania (.osz), Quaver (.qp), and Etterna/StepMania (.sm)"
 readme = "README.md"
 license = {text = "Apache-2.0"}
 requires-python = ">=3.10"
 dependencies = [
-    "demucs>=4.0.0",
+    "demucs==4.1.0",
     "einops",
     "mutagen",
     "numpy>=2",

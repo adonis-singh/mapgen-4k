@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import numpy as np
-from scipy.ndimage import uniform_filter1d
 
 from .events_v7 import ACTIONS, CHORD, DOWN, MIRROR, PRESS, UP, Events
+from .signal_ops import uniform_filter1d
 from .timing_v7 import TICKS
 
 WINDOWS = (1, 3, 8, 15, 30)
@@ -36,7 +36,7 @@ def window_sum(times, values, sample, seconds, *, causal=False):
     return _window_sum_prefix(times, _prefix_sums(values), sample, seconds, causal=causal)
 
 
-def analyse_chart(events: Events, centres_ms):
+def analyse_chart(events: Events, centres_ms, *, full_plan=True):
     """Style targets use physical units. Strain estimates are separate from the exact QSS label."""
     t = events.ms.astype(np.float64) / 1000
     centres = centres_ms / 1000.
@@ -67,11 +67,14 @@ def analyse_chart(events: Events, centres_ms):
     p_sums = _prefix_sums(pressure)
     strain = [_window_sum_prefix(t, p_sums, centres, w) / (6. * w) for w in WINDOWS]
     fatigue = _window_sum_prefix(t, p_sums, centres, 15, causal=True) / 90
-    recovery = np.maximum(0, fatigue - _window_sum_prefix(t, p_sums, centres, 2, causal=True) / 12)
-    hand_change = np.abs(np.diff(pressure, axis=0, prepend=0)).sum(1)
-    rates = window_sum(t, np.column_stack((size, hold.sum(1), size == 2, jack.sum(1),
-                                          hand_change, release.sum(1))), centres, 2)
-    plan = np.column_stack((*strain, fatigue, recovery, rates / np.array([20, 6, 6, 5, 24, 6])))
+    if full_plan:
+        recovery = np.maximum(0, fatigue - _window_sum_prefix(t, p_sums, centres, 2, causal=True) / 12)
+        hand_change = np.abs(np.diff(pressure, axis=0, prepend=0)).sum(1)
+        rates = window_sum(t, np.column_stack((size, hold.sum(1), size == 2, jack.sum(1),
+                                              hand_change, release.sum(1))), centres, 2)
+        plan = np.column_stack((*strain, fatigue, recovery, rates / np.array([20, 6, 6, 5, 24, 6])))
+    else:
+        plan = np.column_stack((*strain, fatigue))
     sampled = np.arange(times[0], times[-1] + .25, .5)
     s_sums = _prefix_sums(s[:, None])
     local = _window_sum_prefix(times, s_sums, sampled, 1).ravel()

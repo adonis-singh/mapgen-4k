@@ -7,6 +7,7 @@ import {mergeLibrary} from './catalog.ts'
 import {Skin} from './skin.ts'
 import {Sound} from './audio.ts'
 import {Session} from './game.ts'
+import {canShare,showShare,openShared} from './share.ts'
 import {mapMaker} from './create.ts'
 import {displayResults,scoreRow} from './results.ts'
 import {panel,showOptions,showExport,reset,rebind} from './options.ts'
@@ -246,6 +247,7 @@ function select(item:Song,i:number,listen:boolean){
   const signal=controller.signal
   song=item;index=i;pack=same?previous:undefined;ready=false
   $('download').hidden=true
+  if(HOSTED)$('share').hidden=true
   localStorage.setItem('current',song.id);localStorage.setItem('level-'+song.id,String(i))
   button('play').disabled=true
   button('play').querySelector('span')!.textContent='Loading…'
@@ -264,6 +266,7 @@ function select(item:Song,i:number,listen:boolean){
       if(signal.aborted)return
       pack=selected
       $('download').hidden=!!item.playOnly
+      if(HOSTED)$('share').hidden=!canShare(selected)
       seek.max=String(Math.round(decoded.duration*1000))
       $('endTime').textContent=clock(sound.duration)
       songArt()
@@ -333,7 +336,7 @@ function random(){
   if(rows.length<2)return
   navigate(1+Math.floor(Math.random()*(rows.length-1)))
 }
-function showImported(item:Song){
+function showImported(item:Song,requested?:number){
   if(screen!=='library')setView('library')
   openLibrary.hidden=false
   if(location.search){
@@ -344,7 +347,7 @@ function showImported(item:Song){
   installedModes();mode.value='0';group.value='sets';sort.value='added'
   search.value='';expanded=false
   paintList()
-  select(item,selectedIndex(item),false)
+  select(item,requested??selectedIndex(item),false)
 }
 async function installMap(file:Blob,focus:boolean){
   importing=true
@@ -448,6 +451,7 @@ async function action(name:string){
   if(importing||launching)return
   switch(name){
     case 'create':stopMusic();maker?.open();break
+    case 'share':if(HOSTED&&pack)showShare(pack,index);break
     case 'download':if(pack)showExport(pack);break
     case 'upload':input('pick').click();break
     case 'pickSkin':input('skinPick').click();break
@@ -624,6 +628,21 @@ async function init(){
   openLibrary.hidden=!item
   if(item)select(item,selectedIndex(item,current&&item.replaces?.includes(current)?current:item.id),false)
   else setView('home')
+  if(HOSTED){
+    const receive=()=>{
+      if(session||launching||importing||panel.open||maker?.dialog.open)return
+      openShared(async (value,position)=>{
+        const installed=songs.find(x=>x.id===value.song.id)
+        if(!installed){
+          await library.add(value)
+          songs.unshift(value.song)
+        }
+        showImported(installed??value.song,position)
+      })
+    }
+    window.addEventListener('hashchange',receive)
+    receive()
+  }
   maker?.resume()
 }
 void init().catch(error=>{ $('songTitle').textContent='Library unavailable';tell(error) })

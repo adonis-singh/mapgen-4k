@@ -6,9 +6,10 @@
   "preview_urls": false,
   "observability": {"enabled": false},
   "assets": {"directory": "./dist-public", "run_worker_first": ["/api/*"]},
-  "durable_objects": {"bindings": [{"name": "QUEUE", "class_name": "MapQueue"}]},
-  "migrations": [{"tag":"v1", "new_sqlite_classes":["MapQueue"]}],
+  "durable_objects": {"bindings": [{"name": "QUEUE", "class_name": "MapQueue"}, {"name": "SHARES", "class_name": "SharedMaps"}]},
+  "migrations": [{"tag":"v1", "new_sqlite_classes":["MapQueue"]}, {"tag":"v2", "new_sqlite_classes":["SharedMaps"]}],
   "ratelimits": [
+    {"name":"SHARE_UPLOAD", "namespace_id":"41034", "simple":{"limit":5,"period":60}},
     {"name":"ADMISSION", "namespace_id":"41033", "simple":{"limit":10,"period":60}}
   ]
 }

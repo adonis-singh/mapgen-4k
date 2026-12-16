@@ -12,7 +12,7 @@ import numpy as np
 
 
 @lru_cache(maxsize=1)
-def _qss():
+def _native_lib():
     source = Path(__file__).with_name("qss_v7.cpp")
     root = Path(os.environ.get("XDG_CACHE_HOME", Path.home()/".cache")) / "mapgen"
     root.mkdir(exist_ok=True, parents=True)
@@ -22,10 +22,20 @@ def _qss():
         subprocess.run(["c++", "-std=c++17", "-O3", "-shared", "-fPIC", "-ffp-contract=off",
                         str(source), "-o", str(temp)], check=True)
         temp.replace(lib)
-    fn = ct.CDLL(str(lib)).qss
-    fn.restype = ct.c_double
-    fn.argtypes = [ct.c_void_p, ct.c_int, ct.c_void_p, ct.c_int, ct.c_void_p]
-    return fn
+    cdll = ct.CDLL(str(lib))
+    cdll.qss.restype = ct.c_double
+    cdll.qss.argtypes = [ct.c_void_p, ct.c_int, ct.c_void_p, ct.c_int, ct.c_void_p]
+    cdll.peak_prominences.restype = None
+    cdll.peak_prominences.argtypes = [ct.c_void_p, ct.c_int, ct.c_void_p, ct.c_int, ct.c_void_p]
+    cdll.select_peak_distance.restype = None
+    cdll.select_peak_distance.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_int, ct.c_int, ct.c_void_p]
+    cdll.encode_notes.restype = ct.c_int
+    cdll.encode_notes.argtypes = [ct.c_void_p, ct.c_int, ct.c_int, ct.c_int, ct.c_void_p, ct.c_void_p]
+    return cdll
+
+
+def _qss():
+    return _native_lib().qss
 
 
 def rating_profile(notes):
@@ -34,7 +44,8 @@ def rating_profile(notes):
         return 0., np.array([0], np.int32), np.zeros(1)
     if np.any((a[:, 1] < 0) | (a[:, 1] > 3)):
         raise ValueError("QSS requires four lanes")
-    a = a[np.lexsort((a[:, 1], a[:, 0]))]
+    if len(a) > 1 and np.any((a[1:, 0] < a[:-1, 0]) | ((a[1:, 0] == a[:-1, 0]) & (a[1:, 1] < a[:-1, 1]))):
+        a = a[np.lexsort((a[:, 1], a[:, 0]))]
     start, stop = int(a[0, 0]), int(max(a[-1, 0], a[:, 2].max()))
     last = max(start, stop-15000)
     starts = np.append(np.arange(start, last, 500, dtype=np.int32), np.int32(last))

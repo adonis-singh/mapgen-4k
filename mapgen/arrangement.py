@@ -79,8 +79,8 @@ def arrange(engine, mode, *, candidates, seed, cap, controls, comfortable, bars,
     if progress:
         progress("Finding the main rhythm")
     comfort = comfortable is not False
-    engine._prepare_level(12., cap, controls, comfort)
-    centre, rate = search_range(engine.accents, engine.detail, engine.articulation_evidence, engine.duration)
+    accents, detail = engine._prepare_search_range(cap, controls, comfort)
+    centre, rate = search_range(accents, detail, engine.articulation_evidence, engine.duration)
     # Interleave complete samples across conditioning prompts. The actual
     # difficulty comes from measuring the result after generation.
     groups = candidates // engine.group
@@ -109,13 +109,14 @@ def arrange(engine, mode, *, candidates, seed, cap, controls, comfortable, bars,
         charts.extend(list(pool.proposals(centre, engine.detail, engine.goal, engine.accents)))
 
     def rank(c):
-        c.score = musical_score(c, engine.reprises.score(c.notes))
+        c.score = musical_score(c, c.metrics["reprise_match"])
         return c
 
     takes = []
     for i in range(0, len(charts), 16):
-        takes.extend(rank(c) for c in engine._rescore(charts[i:i+16]))
+        takes.extend(rank(c) for c in engine._rescore(charts[i:i+16], for_musical=True))
     best, lower, upper = select(takes, mode)
+    engine._finalize_musical(best)
     history = [dict(stage="whole", candidates=candidates, prompts=prompts, score=best.score,
                     metrics=best.metrics)]
     if rewrites and progress:
@@ -126,10 +127,12 @@ def arrange(engine, mode, *, candidates, seed, cap, controls, comfortable, bars,
         if span is None:
             break
         spans.append(span)
-        trials = engine._edits(best.notes, *span, alternatives, seed+10000*(i+1))
+        trials = engine._edits(best.notes, *span, alternatives, seed+10000*(i+1), for_musical=True)
         choices = [rank(c) for c in trials if len(c.notes) >= 8]
         choices = [c for c in choices if lower <= c.metrics["rating"] <= upper]
         chosen = max([best, *choices], key=lambda c:c.score)
+        if chosen is not best:
+            engine._finalize_musical(chosen)
         history.append(dict(stage="edit", lo=int(span[0]), hi=int(span[1]),
                             accepted=chosen is not best, score=chosen.score, metrics=chosen.metrics))
         best = chosen

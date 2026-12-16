@@ -5,7 +5,6 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 import gc
-from itertools import chain
 import json
 import math
 from pathlib import Path
@@ -17,7 +16,7 @@ import torch
 from . import config as C
 from .accents_v7 import AcousticClock, features as frame_features, track
 from .analysis_v7 import STYLE, STYLE_SCALE, analyse_chart
-from .critic_v7 import Critic, audio_context
+from .critic_v7 import Critic, audio_context_base, audio_context_for_q
 from .data_v7 import MASK, aligned_audio, collate, generation_input, to_device
 from .decode_v7 import decode
 from .evaluate_v7 import chord_cap, raw_grid
@@ -30,10 +29,8 @@ from .metrics_v7 import (ArticulationEvidence, GridEvidence, LayerEvidence, alig
 from .policy_v7 import Sampling, gather_rows
 from .phrases_v7 import PhrasePool, Reprises
 from .preferences_v7 import preference_score, preferred_controls
-from .prepare_v2 import parse_qua
 from .sample_v7 import Sampler, events_from_rollout, repeat_batch
 from .timing_v7 import TICKS, clock_grid
-from .train_v7 import policy_from_state
 from .train_layers_v7 import LayerPlanner
 
 ROOT = C.MODEL_ROOT / "mapgen"
@@ -41,32 +38,39 @@ DEFAULT_SEED = 7171
 DEFAULT_REWRITES = 5
 
 
-def extract_audio(path, weights, device="cuda", chunks=6, *, on_cpu_done=None, recognize=True, progress=None):
+def extract_audio(path, weights, device="cuda", chunks=6, *, on_cpu_done=None, recognize=True, progress=None,
+                  stereo=None):
+    import os
+    import soxr
     from .audio_v7 import SpectralFeatures
-    from .audio_v4 import release_demucs
+    from .audio_v4 import preload_demucs_cpu, release_demucs
     from .transcribe_v7 import extract_acoustics
     from .pulse_v7 import BeatPrior
-    stereo = decode(path.read_bytes())
+    if stereo is None:
+        stereo = decode(path.read_bytes())
     mono = stereo.mean(0)
+    mono_22k = soxr.resample(mono, 44100, 22050)
+    omp = max(1, int(os.environ.get("OMP_NUM_THREADS", "1")))
+    bp_threads = omp
 
-    def _cpu_task():
-        transcription = extract_acoustics(mono, 44100, weights)
-        extra = on_cpu_done() if on_cpu_done is not None else None
-        return transcription, extra
-
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        acoustics = pool.submit(_cpu_task)
-        prior = BeatPrior(weights, device)(stereo)
-        extractor = SpectralFeatures(device, chunks)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        acoustics = pool.submit(extract_acoustics, mono, 44100, weights,
+                                mono_22k=mono_22k, threads=bp_threads)
+        demucs_fut = pool.submit(preload_demucs_cpu)
+        prior = BeatPrior(weights, device)(mono_22k=mono_22k)
+        preloaded_demucs = demucs_fut.result()
+        preload_fut = pool.submit(on_cpu_done) if on_cpu_done is not None else None
+        extractor = SpectralFeatures(device, chunks, preloaded_demucs=preloaded_demucs)
         fast, mid = extractor([stereo], measure_voice=recognize)[0]
         if recognize:
             voice_share = extractor.voice_share
-        del extractor
+        del extractor, preloaded_demucs
         release_demucs()
         gc.collect()
         if str(device).startswith("cuda"):
             torch.cuda.empty_cache()
-        transcription, extra = acoustics.result()
+        transcription = acoustics.result()
+        extra = preload_fut.result() if preload_fut is not None else None
     audio = aligned_audio(fast, mid, transcription["piano"], transcription["flux"])
     result = dict(audio, beat_prior=prior)
     if recognize:
@@ -172,7 +176,7 @@ class Generator:
         self.sampler = None
         self._sampling_params = params
         self._level_cache = {}
-        self._kv_slot_budget = 88000
+        self._kv_slot_budget = 108000 if self.device.type == "cuda" else 88000
 
     def _amp(self):
         return torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.device.type == "cuda")
@@ -197,6 +201,7 @@ class Generator:
                                        self.grid, self.pulse)
         self.first, self.end = limits(self.grid, self.duration)
         self.base = to_device(collate([generation_input(audio, self.timing, 12)]), self.device)
+        self._base_context = audio_context_base(self.base)
         self.reprises = Reprises(self.grid, self.base["recall"][0].cpu().numpy(),
                                  self.base["structure"][0,:,4].cpu().numpy(), self.duration)
         with self._amp():
@@ -208,6 +213,9 @@ class Generator:
             self._mask_known_emb = self.model.context(
                 self.model.visible(self.base["known"].long()).flatten(-2))
         self.base["known_emb"] = self._mask_known_emb
+        for drop_k in ("fast", "mid", "piano", "flux", "structure"):
+            self.base.pop(drop_k, None)
+        self.hidden.pop("structure", None)
         self.divisions = np.union1d(self.grid[::TICKS//8], self.grid[::TICKS//12])
         phase = np.arctan2(self.pulse[:, 0], self.pulse[:, 1])
         bars = np.flatnonzero(np.abs(phase) < .02)
@@ -244,52 +252,71 @@ class Generator:
             value[:, STYLE.index(k)] = v
         return value
 
-    def _score_one(self, notes, risk):
-        metrics, starts, windows = measure(notes, self.evidence, self.grid, profile=True, divisions=self.divisions)
-        metrics.update(self.grid_evidence.score(notes))
-        detail, missed = self.detail.match(notes)
+    def _score_one(self, notes, risk, *, events=None, for_musical=False):
+        arr = np.asarray(notes, np.int32).reshape(-1, 3)
+        press, groups, counts = np.unique(arr[:, 0], return_inverse=True, return_counts=True)
+        metrics, starts, windows = measure(arr, self.evidence, self.grid, profile=True,
+                                           divisions=self.divisions, press_info=(press, groups, counts))
+        metrics.update(self.grid_evidence.score(arr))
+        detail, missed = self.detail.match(arr, press_counts=(press, counts))
         metrics.update(detail)
-        metrics.update(self.accents.score(notes))
+        metrics.update(self.accents.score(arr, press=press))
+        metrics["articulation_score"] = self.articulation_evidence.score(arr)
+        metrics["critic_mean"], metrics["critic_p95"] = float(risk.mean()), float(np.percentile(risk, 95))
+        risk = risk + self.layer_weight * missed
+        if for_musical:
+            metrics["reprise_match"] = self.reprises.score(arr)
+            return Candidate(notes, 0.0, metrics, risk, windows, starts)
         score = gameplay_score(metrics, self.q, comfortable=self.comfort)
         score += alignment_score(metrics)
-        metrics["articulation_score"] = self.articulation_evidence.score(notes)
         score += metrics["articulation_score"]
         score += preference_score(self.preferences, metrics, self.q)
         # A flat tolerance around the target systematically picked the easiest
         # acceptable chart. Reward precision, with a steeper cost for outlier peaks.
         score -= .85 * abs(metrics["rating"] - self.q)
         if self.comfort:
-            metrics["reprise_match"] = self.reprises.score(notes)
+            metrics["reprise_match"] = self.reprises.score(arr)
             score += 1.45*metrics["reprise_match"]
             score -= 2.2 * abs(metrics["rating"] - self.q)
             score -= 1.1 * max(0., metrics["peak"] - self.q - 1.)**2
             score -= .30 * max(0., metrics["p90"] - self.q - .9)
-        metrics["critic_mean"], metrics["critic_p95"] = float(risk.mean()), float(np.percentile(risk,95))
         score -= .55*metrics["critic_mean"] + .35*metrics["critic_p95"]
         score += self.layer_weight * (3.*metrics["layer_match"] + 1.4*metrics["secondary_coverage"]
                                       - .65*metrics["phrase_error"] - .36*metrics["missed_phrase"]
                                       - .12*min(10., metrics["missed_pulses"]))
         score += self.layer_weight * (7.5*metrics["acoustic_match"] + 4.5*metrics["responsive_accents"])
-        risk = risk + self.layer_weight * missed
         if len(notes) >= 8:
-            observed, plan = analyse_chart(encode(notes,self.grid,self.duration), self.beat_times)
+            ev = events if events is not None else encode(arr, self.grid, self.duration)
+            observed, plan = analyse_chart(ev, self.beat_times, full_plan=False)
             # Compare the resulting chart (not just the sampled style code) to the requested controls.
             error = np.abs(observed - self.goal) / self.spread
             score -= (.24 if self.comfort else .10)*float(error[4]) + .035*float(error.mean())
             for key in self.controls:
                 score -= .40*float(error[STYLE.index(key)])
-            excess = (plan[:, :12] - self.expected_plan[:, :12]).clip(0).max(1)
+            excess = (plan - self.expected_plan[:, :12]).clip(0).max(1)
             metrics["peak_hand_excess"] = float(np.percentile(excess, 99))
             score -= (.40 if self.comfort else .15) * metrics["peak_hand_excess"]
             risk = risk + .3*excess
         return Candidate(notes, float(score), metrics, risk, windows, starts)
 
+    def _finalize_musical(self, candidate):
+        if len(candidate.notes) >= 8 and "peak_hand_excess" not in candidate.metrics:
+            _, plan = analyse_chart(encode(candidate.notes, self.grid, self.duration), self.beat_times, full_plan=False)
+            excess = (plan - self.expected_plan[:, :12]).clip(0).max(1)
+            candidate.metrics["peak_hand_excess"] = float(np.percentile(excess, 99))
+            candidate.risk = candidate.risk + .3 * excess
+        return candidate
+
     @torch.no_grad()
-    def _score(self, charts, grids):
+    def _score(self, charts, grids, *, encoded=None, for_musical=False):
         with self._amp():
             defects = self.critic(self.context, grids, self.base["nbeat"]).sigmoid()
         severity = defects.amax(-1).cpu().numpy()
-        return [self._score_one(notes, risk) for notes, risk in zip(charts, severity, strict=True)]
+        if encoded is None:
+            return [self._score_one(notes, risk, for_musical=for_musical)
+                    for notes, risk in zip(charts, severity, strict=True)]
+        return [self._score_one(notes, risk, events=ev, for_musical=for_musical)
+                for notes, risk, ev in zip(charts, severity, encoded, strict=True)]
 
     def _grid(self, events):
         grid = np.zeros(len(self.grid), np.int16)
@@ -323,13 +350,14 @@ class Generator:
         return min(self.max_events, max(1536, math.ceil(ceil_events / 256) * 256))
 
     def _sample(self, latent, b, count, seed, *, fixed=None, ready=None, prefix=None, batch_group=None,
-                kv_events=None):
+                kv_events=None, for_musical=False):
         rng = torch.Generator(device=self.device).manual_seed(seed)
         if fixed is not None and batch_group is not None and batch_group > self.group:
             sampler = self._ensure_sampler(batch_group, kv_events or self.max_events)
-            expanded = repeat_batch(latent, batch_group)
-            batched = repeat_batch({k: b[k] for k in ("style", "cap", "pulse", "nbeat", "recall")},
-                                   batch_group)
+            expanded = {k: v.expand(batch_group, *(-1 for _ in v.shape[1:]))
+                        for k, v in latent.items() if isinstance(v, torch.Tensor)}
+            batched = {k: b[k].expand(batch_group, *(-1 for _ in b[k].shape[1:]))
+                       for k in ("style", "cap", "pulse", "nbeat", "recall")}
             batched["known"] = b["known"]
             if "known_emb" in b:
                 batched["known_emb"] = b["known_emb"]
@@ -337,16 +365,33 @@ class Generator:
             sub = batch_group // self.group
             for i in range(0, count // self.group, sub):
                 styles = torch.cat([self._styles(latent, rng) for _ in range(sub)], dim=0)
-                with self._amp():
-                    mem = self.model.condition(batched, expanded, styles)
-                mem["row"] = mem["row"] + self.guidance
-                mem["articulation"] = self.articulation
                 seeds = [seed + i + j for j in range(sub)]
-                rollout = sampler.sample(b, mem, seeds, initial_ready=ready, prefix=prefix, fixed=fixed,
-                                         item_params=self._sampling_params, rng_events=self.max_events)
+                if batch_group > 8:
+                    n_beats = 0
+                    for c0 in range(0, batch_group, 8):
+                        c1 = min(batch_group, c0 + 8)
+                        b_c = {k: (v[c0:c1] if v.shape[0] == batch_group else v) for k, v in batched.items()}
+                        e_c = {k: (v[c0:c1] if v.shape[0] == batch_group else v) for k, v in expanded.items()}
+                        with self._amp():
+                            mc = self.model.condition(b_c, e_c, styles[c0:c1])
+                        n_beats = sampler.load_mem_slice(
+                            b["grid"], mc, c0, c1,
+                            row_bias=self.guidance, articulation=self.articulation,
+                        )
+                        del mc
+                    rollout = sampler.sample(b, None, seeds, initial_ready=ready, prefix=prefix, fixed=fixed,
+                                             item_params=self._sampling_params, rng_events=self.max_events, beats=n_beats)
+                else:
+                    with self._amp():
+                        mem = self.model.condition(batched, expanded, styles)
+                    mem["row"] = mem["row"] + self.guidance
+                    mem["articulation"] = self.articulation
+                    rollout = sampler.sample(b, mem, seeds, initial_ready=ready, prefix=prefix, fixed=fixed,
+                                             item_params=self._sampling_params, rng_events=self.max_events)
+                    del mem
                 charts = [e.notes() for e in events_from_rollout(rollout)]
                 combined = [sorted(fixed + x) for x in charts]
-                candidates.extend(self._rescore(combined))
+                candidates.extend(self._rescore(combined, for_musical=for_musical))
             return candidates
         sampler = self._ensure_sampler(self.group, kv_events or self.max_events)
         expanded = repeat_batch(latent, self.group)
@@ -378,8 +423,127 @@ class Generator:
                 candidates.extend(self._score(charts, rollout["truth"]))
             else:
                 combined = [sorted(fixed + x) for x in charts]
-                candidates.extend(self._rescore(combined))
+                candidates.extend(self._rescore(combined, for_musical=for_musical))
         return candidates
+
+    @torch.no_grad()
+    def _prepare_search_range(self, cap, controls, comfortable):
+        """Lightweight Q12 preparation for arrangement.search_range without unused planner/scoring state."""
+        q = 12.0
+        self.cap = (2 if comfortable else chord_cap(q)) if cap is None else cap
+        _, latent = self._prompt(q)
+        goal = (latent["mu"] * self.model.scale_style)[0].cpu().numpy()
+        ctrl = controls or {}
+        if comfortable:
+            ctrl = preferred_controls(self.preferences, q, goal) | ctrl
+            goal[0] = np.clip(goal[0], 5., 7.)
+            goal[1] = min(goal[1], 1.5)
+            goal[6] = min(goal[6], .12)
+            goal[7] = max(goal[7], .80)
+        for key, value in ctrl.items():
+            goal[STYLE.index(key)] = value
+        request = layer_context(q, goal[0], goal[4], goal[5])
+        with self._amp():
+            signal = torch.as_tensor(self.features, device=self.device)[None]
+            valid = torch.ones(signal.shape[:2], dtype=torch.bool, device=self.device)
+            logits = self.layers(signal, torch.as_tensor(request, device=self.device)[None], valid)
+        key = tuple(request)
+        if key not in self.frame_cache:
+            self.frame_cache[key] = track(self.acoustic, self.frame_features, request)
+        detail = LayerEvidence(self.grid, self.features, logits[0].cpu().numpy(), self.duration)
+        return self.frame_cache[key], detail
+
+    @torch.no_grad()
+    def _prepare_natural_levels(self, ordered, indices, cap, controls, comfortable):
+        """Batched sampling-only level prep for natural arrangements (skips unused scoring/accents)."""
+        m = len(indices)
+        qs = [float(ordered[idx]) for idx in indices]
+        q_t = torch.tensor(qs, device=self.device, dtype=self.base["q"].dtype)
+        q_feat = torch.stack((q_t / 20, torch.log1p(q_t) / 3), dim=1)
+        pooled = self.hidden["x"].float().mean(1).expand(m, -1)
+        with self._amp():
+            prior = self.model.prior(torch.cat((pooled, q_feat), -1)).float()
+        mu_all, logs_all = prior.chunk(2, -1)
+        mu_all = torch.nn.functional.softplus(mu_all)
+        logs_all = logs_all.clamp(-4, 1.5)
+        goals_np = (mu_all * self.model.scale_style).cpu().numpy()
+
+        caps_list = []
+        ctrls_list = []
+        params_list = []
+        goals_list = []
+        requests = []
+        for j, idx in enumerate(indices):
+            q = qs[j]
+            raw_ctrl = controls[idx] or {}
+            c_cap = (2 if comfortable else chord_cap(q)) if cap is None else cap
+            params = replace(self.params, articulation=.35)
+            if comfortable:
+                params = replace(params, rhythm_temperature=.7, rapid_cost=float(np.clip((19-q)/5, 0., 1.)))
+                if "jacks" not in raw_ctrl:
+                    params = replace(params, repeat_cost=1.7)
+                params = replace(params, rapid_cost=max(.55, params.rapid_cost))
+            goal = goals_np[j].copy()
+            ctrl = (preferred_controls(self.preferences, q, goal) | raw_ctrl) if comfortable else raw_ctrl
+            if comfortable:
+                goal[0] = np.clip(goal[0], 5., 7.)
+                goal[1] = min(goal[1], 1.5)
+                goal[6] = min(goal[6], .12)
+                goal[7] = max(goal[7], .80)
+            for k, v in ctrl.items():
+                goal[STYLE.index(k)] = v
+            caps_list.append(c_cap)
+            ctrls_list.append(ctrl)
+            params_list.append(params)
+            goals_list.append(goal)
+            requests.append(layer_context(q, goal[0], goal[4], goal[5]))
+
+        batched_m = {k: self.base[k].expand(m, *(-1 for _ in self.base[k].shape[1:]))
+                     for k in ("style", "pulse", "nbeat", "recall")}
+        batched_m["known"] = self.base["known"]
+        batched_m["known_emb"] = self._mask_known_emb
+        batched_m["cap"] = torch.tensor(caps_list, device=self.device, dtype=self.base["cap"].dtype)
+        expanded_m = {k: self.hidden[k].expand(m, *(-1 for _ in self.hidden[k].shape[1:]))
+                      for k in ("x", "local", "valid", "song_bias")}
+        expanded_m["q"] = q_feat
+        expanded_m["mu"] = mu_all
+        expanded_m["log_s"] = logs_all
+        centres = torch.as_tensor(np.stack(goals_list), device=self.device)
+        with self._amp():
+            expected = self.model.condition(batched_m, expanded_m, centres)
+            signal = torch.as_tensor(self.features, device=self.device)[None].expand(m, -1, -1)
+            valid = torch.ones(signal.shape[:2], dtype=torch.bool, device=self.device)
+            logits_all = self.layers(signal, torch.as_tensor(np.stack(requests), device=self.device), valid)
+        logits_np = logits_all.cpu().numpy()
+
+        states, latents = [], []
+        for j, idx in enumerate(indices):
+            q = qs[j]
+            raw_ctrl = controls[idx]
+            detail = LayerEvidence(self.grid, self.features, logits_np[j], self.duration)
+            layer_weight = float(np.clip(1. - max(MIN_Q - q, q - MAX_Q) / 3., 0., 1.))
+            guide = torch.as_tensor(detail.guide(self.grid), device=self.device)
+            row_bias, hold_bias = self.articulation_evidence.guide(q)
+            guidance = layer_weight * guide + torch.as_tensor(row_bias, device=self.device)
+            art = articulation_cues(expected["grid"][j:j+1], logits_all[j:j+1], detail.jumps, layer_weight)
+            if not raw_ctrl or "holds" not in raw_ctrl:
+                pitch = torch.as_tensor(hold_bias, device=self.device) / params_list[j].articulation
+                gain = art[..., 0].clamp(-3., 3.) * art[..., 2] + pitch
+                art[..., 2] = (gain.abs() / 3.).clamp_min(1.)
+                art[..., 0] = gain / art[..., 2]
+            latent = dict(self.hidden)
+            latent["q"] = q_feat[j:j+1]
+            latent["mu"] = mu_all[j:j+1]
+            latent["log_s"] = logs_all[j:j+1]
+            states.append(dict(
+                q=q, cap=caps_list[j], controls=ctrls_list[j], comfort=comfortable,
+                sampling_params=params_list[j], context=None, goal=goals_list[j],
+                spread=None, expected_plan=None, grid_evidence=None,
+                accents=None, detail=detail, layer_weight=layer_weight,
+                guidance=guidance, articulation=art,
+            ))
+            latents.append(latent)
+        return states, latents
 
     def _sample_levels(self, ordered, indices, candidates, seed, cap, controls, comfortable,
                        *, natural=False):
@@ -387,24 +551,22 @@ class Generator:
         m = len(indices)
         batch_group = m * self.group
         kv_events = self._whole_kv_events(max(ordered[i] for i in indices))
-        states = []
-        latents = []
-        for idx in indices:
-            q = ordered[idx]
-            _, latent = self._prepare_level(q, cap, controls[idx] if natural else controls, comfortable)
-            if natural and comfortable:
-                # Even the busiest exploratory take should resist repeated
-                # presses on one attack when the prompts go above Q18.
-                self._sampling_params = replace(self._sampling_params,
-                                                rapid_cost=max(.55, self._sampling_params.rapid_cost))
-            states.append(self._snapshot_level())
-            latents.append(latent)
+        if natural:
+            states, latents = self._prepare_natural_levels(ordered, indices, cap, controls, comfortable)
+        else:
+            states = []
+            latents = []
+            for idx in indices:
+                q = ordered[idx]
+                _, latent = self._prepare_level(q, cap, controls, comfortable)
+                states.append(self._snapshot_level())
+                latents.append(latent)
         sampler = self._ensure_sampler(batch_group, kv_events)
         rngs = [torch.Generator(device=self.device).manual_seed(seed + 1000 * idx) for idx in indices]
         proposals = [float(ordered[idx]) for idx in indices]
         pools = [[] for _ in range(m)]
-        base_fields = {k: self.base[k] for k in ("style", "pulse", "nbeat", "recall")}
-        batched = repeat_batch(base_fields, batch_group)
+        batched = {k: self.base[k].expand(batch_group, *(-1 for _ in self.base[k].shape[1:]))
+                   for k in ("style", "pulse", "nbeat", "recall")}
         batched["known"] = self.base["known"]
         batched["known_emb"] = self._mask_known_emb
         caps = torch.tensor([st["cap"] for st in states for _ in range(self.group)],
@@ -412,11 +574,13 @@ class Generator:
         batched["cap"] = caps
         b_multi = dict(self.base)
         b_multi["cap"] = caps
-        expanded = repeat_batch({k: self.hidden[k] for k in ("x", "local", "valid", "structure", "song_bias")},
-                                batch_group)
+        expanded = {k: self.hidden[k].expand(batch_group, *(-1 for _ in self.hidden[k].shape[1:]))
+                    for k in ("x", "local", "valid", "song_bias")}
         item_params = [st["sampling_params"] for st in states for _ in range(self.group)]
         guidance = torch.cat([st["guidance"].expand(self.group, -1) for st in states], dim=0)
         articulation = torch.cat([st["articulation"].expand(self.group, -1, -1) for st in states], dim=0)
+        ctx_all = None if natural else torch.cat([st["context"].expand(self.group, -1, -1) for st in states], dim=0)
+        nbeat_all = None if natural else self.base["nbeat"].expand(batch_group)
         for r in range(candidates // self.group):
             q_parts, mu_parts, logs_parts, style_parts = [], [], [], []
             for j in range(m):
@@ -436,28 +600,52 @@ class Generator:
             expanded["mu"] = torch.cat(mu_parts, dim=0)
             expanded["log_s"] = torch.cat(logs_parts, dim=0)
             styles = torch.cat(style_parts, dim=0)
-            with self._amp():
-                mem = self.model.condition(batched, expanded, styles)
-            mem["row"] = mem["row"] + guidance
-            mem["articulation"] = articulation
             seeds = [seed + 1000 * idx + r for idx in indices]
-            rollout = sampler.sample(b_multi, mem, seeds, item_params=item_params, rng_events=self.max_events)
+            if batch_group > 8:
+                # Stream planner conditioning at batch 8 directly into sampler buffers to avoid
+                # holding both peak planner activations and a full batch_group mem dict beside KV cache.
+                n_beats = 0
+                for c0 in range(0, batch_group, 8):
+                    c1 = min(batch_group, c0 + 8)
+                    b_c = {k: (v[c0:c1] if v.shape[0] == batch_group else v) for k, v in batched.items()}
+                    e_c = {k: (v[c0:c1] if v.shape[0] == batch_group else v) for k, v in expanded.items()}
+                    with self._amp():
+                        mc = self.model.condition(b_c, e_c, styles[c0:c1])
+                    n_beats = sampler.load_mem_slice(
+                        b_multi["grid"], mc, c0, c1,
+                        row_bias=guidance[c0:c1], articulation=articulation[c0:c1],
+                    )
+                    del mc
+                rollout = sampler.sample(b_multi, None, seeds, item_params=item_params,
+                                         rng_events=self.max_events, beats=n_beats)
+            else:
+                with self._amp():
+                    mem = self.model.condition(batched, expanded, styles)
+                mem["row"] = mem["row"] + guidance
+                mem["articulation"] = articulation
+                rollout = sampler.sample(b_multi, mem, seeds, item_params=item_params, rng_events=self.max_events)
+                del mem
             all_charts = [e.notes() for e in events_from_rollout(rollout)]
-            truth = rollout["truth"]
-            for j in range(m):
-                self._apply_level(states[j])
-                lo_s, hi_s = j * self.group, (j + 1) * self.group
-                if natural:
-                    # Natural arrangements share one reference for musicality.
-                    # Do not steer or rank the samples by a numeric target.
+            if natural:
+                for j in range(m):
+                    lo_s, hi_s = j * self.group, (j + 1) * self.group
                     pools[j].extend(all_charts[lo_s:hi_s])
-                else:
-                    pools[j].extend(self._score(all_charts[lo_s:hi_s], truth[lo_s:hi_s]))
+            else:
+                with self._amp():
+                    defects = self.critic(ctx_all, rollout["truth"], nbeat_all).sigmoid()
+                severity = defects.amax(-1).cpu().numpy()
+                for j in range(m):
+                    self._apply_level(states[j])
+                    lo_s, hi_s = j * self.group, (j + 1) * self.group
+                    pools[j].extend(self._score_one(notes, risk)
+                                    for notes, risk in zip(all_charts[lo_s:hi_s], severity[lo_s:hi_s], strict=True))
         return pools
 
-    def _rescore(self, charts):
-        tokens = [self._grid(encode(row, self.grid, self.duration)) for row in charts]
-        return self._score(charts, torch.as_tensor(np.stack(tokens), device=self.device))
+    def _rescore(self, charts, *, for_musical=False):
+        encoded = [encode(row, self.grid, self.duration) for row in charts]
+        tokens = [self._grid(ev) for ev in encoded]
+        return self._score(charts, torch.as_tensor(np.stack(tokens), device=self.device),
+                           encoded=encoded, for_musical=for_musical)
 
     def _share(self, ordered, pools, cap, controls, comfortable):
         # A good Q12 roll can arise during the Q13.5 search. Re-evaluate the whole
@@ -512,14 +700,16 @@ class Generator:
         return max(possible)[1:] if possible else None
 
     @torch.no_grad()
-    def _edits(self, notes, lo, hi, count, seed, *, ease=0.):
+    def _edits(self, notes, lo, hi, count, seed, *, ease=0., for_musical=False):
         events = encode(notes, self.grid, self.duration)
         fixed, _, left, right, ready = edit_region(notes,self.grid,self.duration,lo*TICKS,hi*TICKS)
         visible = self._grid(encode(fixed,self.grid,self.duration)).reshape(-1)
         visible[left:right] = np.where(visible[left:right] == 0, MASK, visible[left:right])
         prompt, latent = self._prompt(self.q-ease)
         prompt["known"] = torch.as_tensor(visible,device=self.device).view(1,-1,TICKS)
-        prompt.pop("known_emb", None)
+        with self._amp():
+            prompt["known_emb"] = self.model.context(
+                self.model.visible(prompt["known"].long()).flatten(-2))
         prompt["first"] = prompt["first"].new_tensor([left])
         prompt["end"] = prompt["end"].new_tensor([right])
         prefix = prefix_state(events,self.first,left,self.device)
@@ -535,7 +725,7 @@ class Generator:
                         break
         candidates = self._sample(latent, prompt, count, seed, fixed=fixed,
                                   ready=torch.as_tensor(ready, device=self.device), prefix=prefix,
-                                  batch_group=batch_group, kv_events=kv_events)
+                                  batch_group=batch_group, kv_events=kv_events, for_musical=for_musical)
         return [c for c in candidates if not c.metrics["illegal"] and c.metrics["max_chord"] <= self.cap]
 
     def _snapshot_level(self):
@@ -585,7 +775,7 @@ class Generator:
                 params = replace(params, repeat_cost=1.7)
         self._sampling_params = params
         b, latent = self._prompt(self.q)
-        self.context = audio_context(b)
+        self.context = audio_context_for_q(self._base_context, self.q)
         self.goal = (latent["mu"] * self.model.scale_style)[0].cpu().numpy()
         self.spread = (latent["log_s"].exp()[0].cpu().numpy().clip(.08, 1.) * STYLE_SCALE)
         if comfortable:
@@ -758,32 +948,16 @@ def _load_into(module, state_dict, device, bf16_keys=()):
     return module
 
 
-def _materialize_buffers(actor, critic, layers, acoustic, device):
-    from .events_v7 import ACTIONS, MIRROR
-    from .policy_v7 import Grammar
-    from .accents_v7 import WEIGHTS as ACCENT_WEIGHTS
-    target = torch.device(device)
-    actor.grammar = Grammar().to(target)
-    actor.register_buffer("mirror", torch.tensor(MIRROR, device=target), persistent=False)
-    actor.register_buffer("scale_style", torch.tensor(STYLE_SCALE, device=target), persistent=False)
-    actor.listener.register_buffer("neighbours", torch.tensor([-2, 0, 2], device=target), persistent=False)
-    critic.register_buffer("actions", torch.tensor(ACTIONS, dtype=torch.long, device=target), persistent=False)
-    critic.register_buffer("digits", torch.tensor([1, 4, 16, 64], device=target), persistent=False)
-    acoustic.register_buffer("odds", torch.tensor(ACCENT_WEIGHTS, device=target), persistent=False)
-    for mod in (actor, critic, layers, acoustic):
-        if any(t.is_meta for t in chain(mod.parameters(), mod.buffers())):
-            raise RuntimeError(f"Unmaterialized meta tensor in {type(mod).__name__}")
-
-
 def preload_generator(path):
-    """Load mmap bundle and build meta-device module shells on CPU without touching GPU memory."""
+    """Load mmap bundle and build uninitialized module shells on CPU without touching GPU memory."""
+    from .init_v7 import skip_param_init
     from .models_v7 import SCHEMA, Config, MapPolicy
     bundle = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
     if bundle["schema"] != SCHEMA:
         raise ValueError("Incompatible event schema")
     config = Config(**bundle["config"])
-    with torch.device("meta"):
-        actor = MapPolicy(config)
+    with skip_param_init():
+        actor = MapPolicy(config, init=False)
         critic = Critic()
         layers = LayerPlanner()
         acoustic = AcousticClock()
@@ -801,11 +975,23 @@ def load_generator(path, device="cuda", group=4, *, preloaded=None):
                     bf16_keys.add(f"{stack_name}.{m_name}.weight")
                     if m.bias is not None:
                         bf16_keys.add(f"{stack_name}.{m_name}.bias")
+        for head_name in ("previous", "jump", "now", "reuse", "lanes.1", "lanes.3"):
+            bf16_keys.add(f"{head_name}.weight")
+    critic_bf16 = set()
+    if target.type == "cuda":
+        for m_name, m in critic.named_modules():
+            if isinstance(m, (torch.nn.Linear, torch.nn.Conv1d)):
+                critic_bf16.add(f"{m_name}.weight")
+                if m.bias is not None:
+                    critic_bf16.add(f"{m_name}.bias")
     _load_into(actor, bundle["model"], target, bf16_keys)
-    _load_into(critic, bundle["critic"], target)
+    _load_into(critic, bundle["critic"], target, critic_bf16)
     _load_into(layers, bundle["layers"], target)
     _load_into(acoustic, bundle["acoustic"], target)
-    _materialize_buffers(actor, critic, layers, acoustic, target)
+    actor.to(device=target)
+    critic.to(device=target)
+    layers.to(device=target)
+    acoustic.to(device=target)
     return Generator(actor, critic, bundle["preference"], layers, acoustic, group=group)
 
 
@@ -858,6 +1044,7 @@ def main():
     if args.edit_qua:
         if isinstance(levels, str) or len(levels)!=1 or args.bar is None or timing is not None:
             parser.error("Editing requires --bar, a single difficulty, and the original .qua timing")
+        from .prepare_v2 import parse_qua
         doc, notes, timing = parse_qua(args.edit_qua.read_text(encoding="utf-8-sig"), human_only=False)
         edit = sorted(notes), args.bar
     t0 = time.monotonic()

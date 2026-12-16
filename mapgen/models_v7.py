@@ -55,7 +55,8 @@ def rotate(x, phase):
 class RMSNorm(nn.RMSNorm):
     def forward(self, x):
         # A float32 parameter paired with a bf16 activation disables fused RMSNorm.
-        return F.rms_norm(x, self.normalized_shape, self.weight.to(x.dtype), self.eps)
+        w = self.weight if self.weight.dtype == x.dtype else self.weight.to(x.dtype)
+        return F.rms_norm(x, self.normalized_shape, w, self.eps)
 
 
 class Block(nn.Module):
@@ -85,6 +86,13 @@ class Block(nn.Module):
             x = x + self.drop(F.linear(h.transpose(1, 2).reshape(b, t, d), self.project.weight.float()))
             gate, value = F.linear(self.norm2(x), self.up.weight.float()).chunk(2, dim=-1)
             return x + self.drop(F.linear(F.silu(gate) * value, self.down.weight.float()))
+        if not self.training and x1.is_cuda and cache is None:
+            from .kernels_v7 import qkv_rope_split, swiglu_split
+            qkv = self.qkv(x1)
+            q, k, v = qkv_rope_split(qkv, phase[0].contiguous(), phase[1].contiguous(), self.heads, HEAD)
+            h = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=causal)
+            x = x + self.project(h.transpose(1, 2).reshape(b, t, d))
+            return x + self.down(swiglu_split(self.up(self.norm2(x))))
         q, k, v = self.qkv(x1).view(b, t, 3, self.heads, HEAD).permute(2, 0, 3, 1, 4).unbind()
         q, k = rotate(q, phase), rotate(k, phase)
         if cache is not None:
@@ -139,7 +147,7 @@ class Clock(nn.Module):
 
 
 class MapPolicy(nn.Module):
-    def __init__(self, config: Config):
+    def __init__(self, config: Config, *, init: bool = True):
         super().__init__()
         self.config = c = config
         d, w, l = c.width, c.decoder, c.local
@@ -181,11 +189,12 @@ class MapPolicy(nn.Module):
         self.reuse = nn.Linear(w, w, bias=False)
         self.lanes = nn.Sequential(RMSNorm(w, eps=1e-5), nn.Linear(w, w*2), nn.SiLU(),
                                    nn.Linear(w*2, 256))
-        for module in self.modules():
-            if isinstance(module, Block):
-                with torch.no_grad():
-                    module.down.weight.mul_(.5)
-                    module.project.weight.mul_(.5)
+        if init:
+            for module in self.modules():
+                if isinstance(module, Block):
+                    with torch.no_grad():
+                        module.down.weight.mul_(.5)
+                        module.project.weight.mul_(.5)
 
     def freeze_for_inference(self, *, decoder_bf16=False):
         """Share one precision policy between generation and the frozen GRPO backbone."""
@@ -201,6 +210,9 @@ class MapPolicy(nn.Module):
                 for layer in stack.modules():
                     if isinstance(layer, nn.Linear):
                         layer.bfloat16()
+            if decoder_bf16:
+                for head in (self.previous, self.jump, self.now, self.reuse, self.lanes[1], self.lanes[3]):
+                    head.weight.data = head.weight.data.to(torch.bfloat16)
         return self
 
     def acoustic(self, b):
@@ -232,7 +244,7 @@ class MapPolicy(nn.Module):
         else:
             x, timing = pulse, None
             local = x.new_zeros(batch, beats*SUB, self.config.local)
-        mask = valid[:, None, None, :]
+        mask = None if (not self.training and bool(valid.all())) else valid[:, None, None, :]
         phase = rotary(ids, x.dtype)
         for block in self.encoder:
             x = run_block(block, x, phase, mask)
@@ -267,8 +279,9 @@ class MapPolicy(nn.Module):
         x = x + goal[:, None] + known + song_bias
         ids = torch.arange(beats, device=x.device)
         phase = rotary(ids, x.dtype)
+        mask = None if (not self.training and bool(valid.all())) else valid[:, None, None, :]
         for block in self.planner:
-            x = run_block(block, x, phase, valid[:, None, None, :])
+            x = run_block(block, x, phase, mask)
         x = self.plan_norm(x)
         plan = F.softplus(self.plan(x).float())
         motif = self.motif(x).float()
@@ -284,9 +297,11 @@ class MapPolicy(nn.Module):
         t = tick.clamp_min(0)
         state = state_features(down, ready, last, gather_rows(clock, t))
         local = gather_rows(mem["detail"], t // (TICKS//SUB))
+        prev_in = torch.cat((local, state), dim=-1)
+        prev_out = (F.linear(prev_in, self.previous.weight.to(prev_in.dtype), self.previous.bias)
+                    if self.previous.weight.dtype != prev_in.dtype else self.previous(prev_in))
         x = (self.phase(tick % TICKS) + self.gap(dt) + self.action(token)
-             + gather_rows(mem["beat"], t // TICKS)
-             + self.previous(torch.cat((local, state), dim=-1)))
+             + gather_rows(mem["beat"], t // TICKS) + prev_out)
         return self.input_norm(x).to(local.dtype)
 
     def decode(self, h):
@@ -307,8 +322,17 @@ class MapPolicy(nn.Module):
         motif = gather_rows(mem["motif"], beat).softmax(-1)
         flip = self.mirror[remembered.clamp_max(255)]
         recall_emb = (self.action(remembered) * motif[..., :1] + self.action(flip) * motif[..., 1:2])
+        now_in = torch.cat((local, state), dim=-1)
+        now_out = (F.linear(now_in, self.now.weight.to(now_in.dtype), self.now.bias)
+                   if self.now.weight.dtype != now_in.dtype else self.now(now_in))
+        reuse_out = (F.linear(recall_emb, self.reuse.weight.to(recall_emb.dtype))
+                     if self.reuse.weight.dtype != recall_emb.dtype else self.reuse(recall_emb))
         x = (h + self.gap(dt.long()) + self.phase(phase) + gather_rows(mem["beat"], beat)
-             + self.now(torch.cat((local, state), dim=-1)) + self.reuse(recall_emb))
+             + now_out + reuse_out)
+        if self.lanes[1].weight.dtype != x.dtype:
+            y = self.lanes[0](x)
+            y = F.silu(F.linear(y, self.lanes[1].weight.to(y.dtype), self.lanes[1].bias))
+            return F.linear(y, self.lanes[3].weight.to(y.dtype), self.lanes[3].bias)
         return self.lanes(x)
 
     def replay(self, b, mem, clock, params, *, hidden=None):

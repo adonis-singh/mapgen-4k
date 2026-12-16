@@ -9,6 +9,158 @@ import triton.language as tl
 
 
 @triton.jit
+def _qkv_rope_split_kernel(
+    QKV, Cos, Sin, Q_out, K_out, V_out,
+    T,
+    stride_qkv_b, stride_qkv_t,
+    stride_qb, stride_qh, stride_qt,
+    H: tl.constexpr, D: tl.constexpr, HALF_D: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+):
+    bh = tl.program_id(0)
+    tb = tl.program_id(1)
+    b = bh // H
+    h = bh % H
+    t_offs = tb * BLOCK_T + tl.arange(0, BLOCK_T)
+    t_mask = t_offs < T
+    half = tl.arange(0, HALF_D)
+
+    c = tl.load(Cos + t_offs[:, None] * HALF_D + half[None, :], mask=t_mask[:, None], other=0.0).to(tl.float32)
+    s = tl.load(Sin + t_offs[:, None] * HALF_D + half[None, :], mask=t_mask[:, None], other=0.0).to(tl.float32)
+
+    base = QKV + b * stride_qkv_b + t_offs[:, None] * stride_qkv_t + h * D
+    qa = tl.load(base + half[None, :], mask=t_mask[:, None], other=0.0).to(tl.float32)
+    qb = tl.load(base + HALF_D + half[None, :], mask=t_mask[:, None], other=0.0).to(tl.float32)
+    ka = tl.load(base + H * D + half[None, :], mask=t_mask[:, None], other=0.0).to(tl.float32)
+    kb = tl.load(base + H * D + HALF_D + half[None, :], mask=t_mask[:, None], other=0.0).to(tl.float32)
+    va = tl.load(base + 2 * H * D + half[None, :], mask=t_mask[:, None], other=0.0)
+    vb = tl.load(base + 2 * H * D + HALF_D + half[None, :], mask=t_mask[:, None], other=0.0)
+
+    out_off = b * stride_qb + h * stride_qh + t_offs[:, None] * stride_qt
+    tl.store(Q_out + out_off + half[None, :], (qa * c - qb * s).to(Q_out.dtype.element_ty), mask=t_mask[:, None])
+    tl.store(Q_out + out_off + HALF_D + half[None, :], (qa * s + qb * c).to(Q_out.dtype.element_ty), mask=t_mask[:, None])
+    tl.store(K_out + out_off + half[None, :], (ka * c - kb * s).to(K_out.dtype.element_ty), mask=t_mask[:, None])
+    tl.store(K_out + out_off + HALF_D + half[None, :], (ka * s + kb * c).to(K_out.dtype.element_ty), mask=t_mask[:, None])
+    tl.store(V_out + out_off + half[None, :], va, mask=t_mask[:, None])
+    tl.store(V_out + out_off + HALF_D + half[None, :], vb, mask=t_mask[:, None])
+
+
+@triton.jit
+def _swiglu_split_kernel(Up, Out, H, stride_u, stride_o, BLOCK_H: tl.constexpr):
+    row = tl.program_id(0)
+    hb = tl.program_id(1)
+    offs = hb * BLOCK_H + tl.arange(0, BLOCK_H)
+    mask = offs < H
+    u_ptr = Up + row * stride_u
+    g = tl.load(u_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    v = tl.load(u_ptr + H + offs, mask=mask, other=0.0).to(tl.float32)
+    y = (g * tl.sigmoid(g)) * v
+    tl.store(Out + row * stride_o + offs, y.to(Out.dtype.element_ty), mask=mask)
+
+
+def qkv_rope_split(qkv: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
+                   heads: int, head_dim: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    B, T, _ = qkv.shape
+    q = torch.empty((B, heads, T, head_dim), device=qkv.device, dtype=qkv.dtype)
+    k = torch.empty_like(q)
+    v = torch.empty_like(q)
+    bt = 16
+    _qkv_rope_split_kernel[(B * heads, triton.cdiv(T, bt))](
+        qkv, cos, sin, q, k, v, T,
+        qkv.stride(0), qkv.stride(1), q.stride(0), q.stride(1), q.stride(2),
+        H=heads, D=head_dim, HALF_D=head_dim // 2, BLOCK_T=bt, num_warps=4,
+    )
+    return q, k, v
+
+
+def swiglu_split(up: torch.Tensor) -> torch.Tensor:
+    *lead, two_h = up.shape
+    h = two_h // 2
+    u2 = up.reshape(-1, two_h)
+    m = u2.shape[0]
+    out = torch.empty((m, h), device=up.device, dtype=up.dtype)
+    bh = 256
+    _swiglu_split_kernel[(m, triton.cdiv(h, bh))](
+        u2, out, h, u2.stride(0), out.stride(0), BLOCK_H=bh, num_warps=4,
+    )
+    return out.view(*lead, h)
+
+
+@triton.jit
+def _rmsnorm_kernel(
+    X, W, Out,
+    stride_x, stride_o,
+    D: tl.constexpr, BLOCK_D: tl.constexpr, eps: tl.constexpr,
+):
+    b = tl.program_id(0)
+    offs = tl.arange(0, BLOCK_D)
+    mask = offs < D
+    x = tl.load(X + b * stride_x + offs, mask=mask, other=0.0).to(tl.float32)
+    w = tl.load(W + offs, mask=mask, other=0.0).to(tl.float32)
+    var = tl.sum(x * x, axis=0) / D
+    inv = tl.math.rsqrt(var + eps)
+    tl.store(Out + b * stride_o + offs, x * inv * w, mask=mask)
+
+
+@triton.jit
+def _bf16w_qkv_rope_kv_kernel(
+    A, W, Cos, Sin, K_cache, V_cache, Q_out, Pos,
+    M, K,
+    stride_am, stride_ak, stride_wn, stride_wk,
+    stride_cb, stride_ch, stride_ct,
+    stride_qb, stride_qh,
+    H: tl.constexpr, D: tl.constexpr, HALF_D: tl.constexpr,
+    PREC: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    pid_m = tl.program_id(1)
+    kind = pid // H
+    h = pid % H
+    offs_m = pid_m * BM + tl.arange(0, BM)
+    mask_m = offs_m < M
+    half = tl.arange(0, HALF_D)
+    row_a = pid * D + half
+    row_b = pid * D + HALF_D + half
+
+    acc_a = tl.zeros((BM, HALF_D), dtype=tl.float32)
+    acc_b = tl.zeros((BM, HALF_D), dtype=tl.float32)
+    for k0 in range(0, K, BK):
+        offs_k = k0 + tl.arange(0, BK)
+        mask_k = offs_k < K
+        a = tl.load(A + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak,
+                    mask=mask_m[:, None] & mask_k[None, :], other=0.0)
+        wa = tl.load(W + row_a[:, None] * stride_wn + offs_k[None, :] * stride_wk,
+                     mask=mask_k[None, :], other=0.0).to(tl.float32)
+        wb = tl.load(W + row_b[:, None] * stride_wn + offs_k[None, :] * stride_wk,
+                     mask=mask_k[None, :], other=0.0).to(tl.float32)
+        acc_a += tl.dot(a, tl.trans(wa), input_precision=PREC)
+        acc_b += tl.dot(a, tl.trans(wb), input_precision=PREC)
+
+    pos = tl.load(Pos)
+    if kind < 2:
+        c = tl.load(Cos + pos * HALF_D + half).to(tl.float32)[None, :]
+        s = tl.load(Sin + pos * HALF_D + half).to(tl.float32)[None, :]
+        out_a = acc_a * c - acc_b * s
+        out_b = acc_a * s + acc_b * c
+    else:
+        out_a = acc_a
+        out_b = acc_b
+
+    if kind == 0:
+        q_ptr = Q_out + offs_m[:, None] * stride_qb + h * stride_qh
+        tl.store(q_ptr + half[None, :], out_a, mask=mask_m[:, None])
+        tl.store(q_ptr + HALF_D + half[None, :], out_b, mask=mask_m[:, None])
+    elif kind == 1:
+        kc_ptr = K_cache + offs_m[:, None] * stride_cb + h * stride_ch + pos * stride_ct
+        tl.store(kc_ptr + half[None, :], out_a, mask=mask_m[:, None])
+        tl.store(kc_ptr + HALF_D + half[None, :], out_b, mask=mask_m[:, None])
+    else:
+        vc_ptr = V_cache + offs_m[:, None] * stride_cb + h * stride_ch + pos * stride_ct
+        tl.store(vc_ptr + half[None, :], out_a, mask=mask_m[:, None])
+        tl.store(vc_ptr + HALF_D + half[None, :], out_b, mask=mask_m[:, None])
+
+
+@triton.jit
 def _rope_kv_write_kernel(
     QKV, Cos, Sin, K_cache, V_cache, Q_out, Pos,
     H: tl.constexpr, D: tl.constexpr, HALF_D: tl.constexpr,
@@ -57,7 +209,7 @@ def _flash_decode_stage1_kernel(
     stride_vb, stride_vh, stride_vt,
     stride_ob, stride_oh, stride_os,
     stride_lb, stride_lh, stride_ls,
-    scale,
+    scale_log2,
     NUM_SPLITS: tl.constexpr,
     BLOCK_T: tl.constexpr,
     HEAD_DIM: tl.constexpr,
@@ -80,7 +232,7 @@ def _flash_decode_stage1_kernel(
                  tl.zeros([HEAD_DIM], dtype=tl.float32))
         return
 
-    q = tl.load(Q + b * stride_qb + h * stride_qh + d_offs) * scale
+    q = tl.load(Q + b * stride_qb + h * stride_qh + d_offs) * scale_log2
     m_i = float("-inf")
     l_i = 0.0
     acc = tl.zeros([HEAD_DIM], dtype=tl.float32)
@@ -96,8 +248,8 @@ def _flash_decode_stage1_kernel(
         qk = tl.where(t_mask, qk, float("-inf"))
         m_ij = tl.max(qk, axis=0)
         m_new = tl.maximum(m_i, m_ij)
-        alpha = tl.exp(m_i - m_new)
-        p = tl.exp(qk - m_new)
+        alpha = tl.math.exp2(m_i - m_new)
+        p = tl.math.exp2(qk - m_new)
         l_i = l_i * alpha + tl.sum(p, axis=0)
         v = tl.load(v_base + t_offs[:, None] * stride_vt + d_offs[None, :],
                     mask=t_mask[:, None], other=0.0).to(tl.float32)
@@ -105,7 +257,7 @@ def _flash_decode_stage1_kernel(
         m_i = m_new
 
     acc = acc / l_i
-    lse = m_i + tl.log(l_i)
+    lse = m_i + tl.math.log2(l_i)
     tl.store(Mid_LSE + b * stride_lb + h * stride_lh + split_id * stride_ls, lse)
     tl.store(Mid_O + b * stride_ob + h * stride_oh + split_id * stride_os + d_offs, acc)
 
@@ -127,7 +279,7 @@ def _flash_decode_stage2_kernel(
     d_offs = tl.arange(0, HEAD_DIM)
     lse = tl.load(Mid_LSE + b * stride_lb + h * stride_lh + s_offs * stride_ls)
     m = tl.max(lse, axis=0)
-    w = tl.exp(lse - m)
+    w = tl.math.exp2(lse - m)
     w = w / tl.sum(w, axis=0)
     o = tl.load(Mid_O + b * stride_ob + h * stride_oh + s_offs[:, None] * stride_os + d_offs[None, :])
     out = tl.sum(w[:, None] * o, axis=0)
@@ -144,6 +296,8 @@ def _bf16w_linear_kernel(
     stride_om, stride_on,
     HAS_BIAS: tl.constexpr,
     HAS_RES: tl.constexpr,
+    DO_SILU: tl.constexpr,
+    PREC: tl.constexpr,
     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
 ):
     pid_n = tl.program_id(0)
@@ -160,12 +314,14 @@ def _bf16w_linear_kernel(
                     mask=mask_m[:, None] & mask_k[None, :], other=0.0)
         w = tl.load(W + offs_n[:, None] * stride_wn + offs_k[None, :] * stride_wk,
                     mask=mask_n[:, None] & mask_k[None, :], other=0.0).to(tl.float32)
-        acc += tl.dot(a, tl.trans(w), input_precision="tf32x3")
+        acc += tl.dot(a, tl.trans(w), input_precision=PREC)
     if HAS_BIAS:
         acc += tl.load(Bias + offs_n, mask=mask_n, other=0.0).to(tl.float32)[None, :]
     if HAS_RES:
         acc += tl.load(Res + offs_m[:, None] * stride_rm + offs_n[None, :] * stride_rn,
                        mask=mask_m[:, None] & mask_n[None, :], other=0.0)
+    if DO_SILU:
+        acc = acc * tl.sigmoid(acc)
     tl.store(Out + offs_m[:, None] * stride_om + offs_n[None, :] * stride_on,
              acc, mask=mask_m[:, None] & mask_n[None, :])
 
@@ -177,6 +333,7 @@ def _bf16w_swiglu_kernel(
     stride_am, stride_ak,
     stride_wn, stride_wk,
     stride_om, stride_on,
+    PREC: tl.constexpr,
     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
 ):
     pid_n = tl.program_id(0)
@@ -196,11 +353,38 @@ def _bf16w_swiglu_kernel(
                      mask=mask_n[:, None] & mask_k[None, :], other=0.0).to(tl.float32)
         wv = tl.load(W + (H + offs_n)[:, None] * stride_wn + offs_k[None, :] * stride_wk,
                      mask=mask_n[:, None] & mask_k[None, :], other=0.0).to(tl.float32)
-        acc_g += tl.dot(a, tl.trans(wg), input_precision="tf32x3")
-        acc_v += tl.dot(a, tl.trans(wv), input_precision="tf32x3")
+        acc_g += tl.dot(a, tl.trans(wg), input_precision=PREC)
+        acc_v += tl.dot(a, tl.trans(wv), input_precision=PREC)
     out = (acc_g * tl.sigmoid(acc_g)) * acc_v
     tl.store(Out + offs_m[:, None] * stride_om + offs_n[None, :] * stride_on,
              out, mask=mask_m[:, None] & mask_n[None, :])
+
+
+def rmsnorm(x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
+    B, D = x.shape
+    _rmsnorm_kernel[(B,)](
+        x, weight, out, x.stride(0), out.stride(0),
+        D=D, BLOCK_D=triton.next_power_of_2(D), eps=eps, num_warps=4,
+    )
+    return out
+
+
+def bf16w_qkv_rope_kv_write(
+    x: torch.Tensor, weight: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
+    k_cache: torch.Tensor, v_cache: torch.Tensor, q_out: torch.Tensor,
+    pos: torch.Tensor, heads: int, head_dim: int,
+    *, precision: str = "tf32x3",
+) -> None:
+    M, K = x.shape
+    _bf16w_qkv_rope_kv_kernel[(3 * heads, triton.cdiv(M, 16))](
+        x, weight, cos, sin, k_cache, v_cache, q_out, pos,
+        M, K,
+        x.stride(0), x.stride(1), weight.stride(0), weight.stride(1),
+        k_cache.stride(0), k_cache.stride(1), k_cache.stride(2),
+        q_out.stride(0), q_out.stride(1),
+        H=heads, D=head_dim, HALF_D=head_dim // 2,
+        PREC=precision, BM=16, BK=64, num_warps=4, num_stages=3,
+    )
 
 
 def rope_kv_write(qkv: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
@@ -221,7 +405,7 @@ def flash_decode(q: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor,
                  pos: torch.Tensor, mid_o: torch.Tensor, mid_lse: torch.Tensor,
                  out: torch.Tensor, num_splits: int = 8, block_t: int = 32) -> None:
     B, H, D = q.shape
-    scale = 1.0 / math.sqrt(D)
+    scale_log2 = (1.0 / math.sqrt(D)) * 1.4426950408889634
     _flash_decode_stage1_kernel[(B * H, num_splits)](
         q, k_cache, v_cache, pos, mid_o, mid_lse, H,
         q.stride(0), q.stride(1),
@@ -229,7 +413,8 @@ def flash_decode(q: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor,
         v_cache.stride(0), v_cache.stride(1), v_cache.stride(2),
         mid_o.stride(0), mid_o.stride(1), mid_o.stride(2),
         mid_lse.stride(0), mid_lse.stride(1), mid_lse.stride(2),
-        scale, NUM_SPLITS=num_splits, BLOCK_T=block_t, HEAD_DIM=D, num_warps=4,
+        scale_log2, NUM_SPLITS=num_splits, BLOCK_T=block_t, HEAD_DIM=D,
+        num_warps=4, num_stages=2,
     )
     _flash_decode_stage2_kernel[(B * H,)](
         mid_o, mid_lse, out, H,
@@ -241,10 +426,12 @@ def flash_decode(q: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor,
 
 
 def bf16w_linear(x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor,
-                 bias: torch.Tensor | None = None, res: torch.Tensor | None = None) -> torch.Tensor:
+                 bias: torch.Tensor | None = None, res: torch.Tensor | None = None,
+                 *, silu: bool = False, precision: str = "tf32x3") -> torch.Tensor:
     M, K = x.shape
     N = weight.shape[0]
-    BN, BK = 32, 64
+    BN = 32
+    BK = 128 if (precision == "tf32" and K >= 1024) else 64
     _bf16w_linear_kernel[(triton.cdiv(N, BN), triton.cdiv(M, 16))](
         x, weight,
         bias if bias is not None else x,
@@ -255,8 +442,8 @@ def bf16w_linear(x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor,
         weight.stride(0), weight.stride(1),
         res.stride(0) if res is not None else 0, res.stride(1) if res is not None else 0,
         out.stride(0), out.stride(1),
-        HAS_BIAS=bias is not None, HAS_RES=res is not None,
-        BM=16, BN=BN, BK=BK, num_warps=4,
+        HAS_BIAS=bias is not None, HAS_RES=res is not None, DO_SILU=silu,
+        PREC=precision, BM=16, BN=BN, BK=BK, num_warps=4, num_stages=3,
     )
     return out
 
@@ -286,7 +473,7 @@ def _history_prep_kernel(
     sub_idx = tl.minimum(t // 4, max_sub - 1)
     l_offs = tl.arange(0, BLOCK_L)
     l_mask = l_offs < LOCAL_DIM
-    det = tl.load(Detail + b * stride_det_b + sub_idx * stride_det_t + l_offs, mask=l_mask, other=0.0)
+    det = tl.load(Detail + b * stride_det_b + sub_idx * stride_det_t + l_offs, mask=l_mask, other=0.0).to(tl.float32)
     ls_ptr = OutLocalState + b * stride_ls
     tl.store(ls_ptr + l_offs, det, mask=l_mask)
 
@@ -311,7 +498,7 @@ def _history_prep_kernel(
     val = (tl.load(PhaseW + ph * stride_pw + d_offs, mask=d_mask, other=0.0)
            + tl.load(GapW + dt * stride_gw + d_offs, mask=d_mask, other=0.0)
            + tl.load(ActionW + token * stride_aw + d_offs, mask=d_mask, other=0.0)
-           + tl.load(Beat + b * stride_beat_b + bt * stride_beat_t + d_offs, mask=d_mask, other=0.0))
+           + tl.load(Beat + b * stride_beat_b + bt * stride_beat_t + d_offs, mask=d_mask, other=0.0).to(tl.float32))
     tl.store(OutSum + b * stride_sum + d_offs, val, mask=d_mask)
 
 
@@ -341,7 +528,7 @@ def _action_prep_kernel(
     # 1. Gather detail + 13 state features
     l_offs = tl.arange(0, BLOCK_L)
     l_mask = l_offs < LOCAL_DIM
-    det = tl.load(Detail + b * stride_det_b + sub_idx * stride_det_t + l_offs, mask=l_mask, other=0.0)
+    det = tl.load(Detail + b * stride_det_b + sub_idx * stride_det_t + l_offs, mask=l_mask, other=0.0).to(tl.float32)
     ls_ptr = OutLocalState + b * stride_ls
     tl.store(ls_ptr + l_offs, det, mask=l_mask)
 
@@ -386,7 +573,7 @@ def _action_prep_kernel(
     base = (tl.load(H_in + b * stride_h + d_offs, mask=d_mask, other=0.0)
             + tl.load(GapW + dt * stride_gw + d_offs, mask=d_mask, other=0.0)
             + tl.load(PhaseW + phase * stride_pw + d_offs, mask=d_mask, other=0.0)
-            + tl.load(Beat + b * stride_beat_b + beat * stride_beat_t + d_offs, mask=d_mask, other=0.0))
+            + tl.load(Beat + b * stride_beat_b + beat * stride_beat_t + d_offs, mask=d_mask, other=0.0).to(tl.float32))
     tl.store(OutSum + b * stride_sum + d_offs, base, mask=d_mask)
 
 
@@ -427,7 +614,8 @@ def action_prep(h, tick, delta, now, down, ready, last, detail, beat, recall, gr
     )
 
 
-def bf16w_swiglu(x: torch.Tensor, weight_up: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+def bf16w_swiglu(x: torch.Tensor, weight_up: torch.Tensor, out: torch.Tensor,
+                 *, precision: str = "tf32x3") -> torch.Tensor:
     M, K = x.shape
     H = weight_up.shape[0] // 2
     BN, BK = 32, 64
@@ -437,7 +625,7 @@ def bf16w_swiglu(x: torch.Tensor, weight_up: torch.Tensor, out: torch.Tensor) ->
         x.stride(0), x.stride(1),
         weight_up.stride(0), weight_up.stride(1),
         out.stride(0), out.stride(1),
-        BM=16, BN=BN, BK=BK, num_warps=4,
+        PREC=precision, BM=16, BN=BN, BK=BK, num_warps=4, num_stages=3,
     )
     return out
 

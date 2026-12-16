@@ -96,7 +96,7 @@ for(const family of ['inter','exo-2']){
   await copyFile('node_modules/@fontsource-variable/'+family+'/files/'+family+'-latin-wght-normal.woff2',out+'/'+family+'.woff2')
 }
 const source={}
-for(const dir of ['src','scripts','public','test','server','demo','cloud']){
+for(const dir of ['src','scripts','public','test','server','demo','cloud','pages']){
   for(const entry of await readdir(dir,{withFileTypes:true})){
     if(entry.isFile()&&!entry.name.endsWith('.qp')&&!entry.name.endsWith('.webp')){
       const name=dir+'/'+entry.name

@@ -27,26 +27,29 @@ def _semitone_cqt_bank(sr: int = C.SR, n_fft: int = 4096, f_min: float = 65.4063
     return fb
 
 
-_CQT_FB_CACHE: dict[str, torch.Tensor] = {}
+_CQT_FB_CACHE: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
 
 
 def _cqt_25hz_gpu(mono_stem: torch.Tensor, target_t25: int, device: str) -> torch.Tensor:
     """Compute standardized [target_t25, 48] log-semitone CQT at 25 Hz (hop=1764 @ 44.1kHz) on GPU."""
     key = str(device)
     if key not in _CQT_FB_CACHE:
-        _CQT_FB_CACHE[key] = torch.from_numpy(_semitone_cqt_bank()).to(device)
-    fb = _CQT_FB_CACHE[key]
+        _CQT_FB_CACHE[key] = (
+            torch.from_numpy(_semitone_cqt_bank()).to(device),
+            torch.hann_window(4096, device=device, dtype=torch.float32),
+        )
+    fb, win = _CQT_FB_CACHE[key]
     n_fft = 4096
     hop = C.HOP * 4  # 1764 samples = 40ms = 25 Hz
-    win = torch.hann_window(n_fft, device=device, dtype=torch.float32)
     x = mono_stem.float()
-    if x.numel() < n_fft:
-        x = F.pad(x, (0, n_fft - x.numel()))
+    if x.shape[-1] < n_fft:
+        x = F.pad(x, (0, n_fft - x.shape[-1]))
     spec = torch.stft(x, n_fft=n_fft, hop_length=hop, win_length=n_fft, window=win, center=True, return_complex=True)
-    pwr = spec.abs().pow(2).transpose(0, 1)  # [T', F]
-    cqt = torch.log1p(100.0 * (pwr @ fb))  # [T', 48]
-    cqt = (cqt - cqt.mean(dim=0, keepdim=True)) / (cqt.std(dim=0, keepdim=True).clamp_min(1e-4))
+    pwr = spec.abs().pow(2).transpose(-2, -1)  # [..., T', F]
+    cqt = torch.log1p(100.0 * (pwr @ fb))  # [..., T', 48]
+    cqt = (cqt - cqt.mean(dim=-2, keepdim=True)) / (cqt.std(dim=-2, keepdim=True).clamp_min(1e-4))
     cqt = cqt.clamp(-5.0, 5.0)
-    if len(cqt) >= target_t25:
-        return cqt[:target_t25]
-    return F.pad(cqt, (0, 0, 0, target_t25 - len(cqt)))
+    t_len = cqt.shape[-2]
+    if t_len >= target_t25:
+        return cqt[..., :target_t25, :]
+    return F.pad(cqt, (0, 0, 0, target_t25 - t_len))

@@ -9,14 +9,11 @@ import re
 import zipfile
 
 import numpy as np
-from scipy.optimize import minimize
-from scipy.special import expit
-
 from .analysis_v7 import STYLE, analyse_chart
 from .events_v7 import encode
 from .timing_v7 import clock_grid, TICKS
 from .metrics_v7 import audio_evidence, measure
-from .prepare_v2 import parse_qua
+from .signal_ops import expit
 
 FEATURES = ("accuracy", "peak", "p90", "holes", "clean_releases", "spacing", "balance",
             "jacks", "attack", "releases", "sustains", "triples", "burst")
@@ -30,6 +27,7 @@ def preference_vector(m, q):
 
 
 def fit(votes, regularization=2.5):
+    from scipy.optimize import minimize
     differences = np.array([np.subtract(v["preferred"], v["rejected"]) for v in votes])
     def objective(w):
         logits = differences @ w
@@ -58,6 +56,7 @@ def preference_score(model, metrics, q):
 
 
 def read_maps(path):
+    from .prepare_v2 import parse_qua
     with zipfile.ZipFile(path) as z:
         maps = {}
         audio_files = set()

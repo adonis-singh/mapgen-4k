@@ -44,7 +44,10 @@ class Sampler:
         self._use_triton = dev.type == "cuda"
         self._bf16_decoder = (self._use_triton and len(policy.decoder) > 0
                               and policy.decoder[0].qkv.weight.dtype == torch.bfloat16)
+        self._bf16_heads = self._bf16_decoder and policy.previous.weight.dtype == torch.bfloat16
+        self._mat_prec = "tf32" if self._bf16_decoder else "tf32x3"
         self.graphs = {}
+        self.graphs_multi = {}
         c = policy.config
         dtype = policy.gap.weight.dtype
 
@@ -54,7 +57,8 @@ class Sampler:
         def ints(*shape):
             return zeros(*shape, ty=torch.long)
 
-        self.mem = dict(beat=zeros(max_beats, c.decoder), detail=zeros(max_beats*SUB, c.local),
+        mem_ty = torch.bfloat16 if (self._bf16_decoder and not record_replay) else dtype
+        self.mem = dict(beat=zeros(max_beats, c.decoder, ty=mem_ty), detail=zeros(max_beats*SUB, c.local, ty=mem_ty),
                         motif=zeros(max_beats, 4, ty=torch.float32), row=zeros(max_beats*TICKS, ty=torch.float32))
         if dynamic_params or params.articulation:
             self.mem["articulation"] = zeros(max_beats*TICKS, 4, ty=torch.float32)
@@ -95,19 +99,26 @@ class Sampler:
         cache_dtype = torch.float16 if (self._use_triton and not record_replay) else dtype
         self.cache = torch.zeros((c.depth, 2, group, heads, max_events, HEAD),
                                  device=dev, dtype=cache_dtype)
+        self._attn_splits = 4 if group >= 12 else 8
+        self._attn_block_t = 64 if group <= 8 else 32
         self.axis = torch.arange(max_events, device=dev)
         self.phase = rotary(self.axis, dtype)
         self.random = zeros(max_events, STOP+1+256, ty=torch.float32)
         if self._use_triton:
             self._cos = self.phase[0].contiguous()
             self._sin = self.phase[1].contiguous()
-            self._qkv_buf = torch.empty((group, 3 * c.decoder), device=dev, dtype=torch.float32)
+            self._qkv_buf = None if self._bf16_decoder else torch.empty((group, 3 * c.decoder), device=dev, dtype=torch.float32)
             self._q_buf = torch.empty((group, heads, HEAD), device=dev, dtype=torch.float32)
             self._attn_out = torch.empty((group, c.decoder), device=dev, dtype=torch.float32)
-            self._mid_o = torch.empty((group, heads, 8, HEAD), device=dev, dtype=torch.float32)
-            self._mid_lse = torch.empty((group, heads, 8), device=dev, dtype=torch.float32)
+            self._mid_o = torch.empty((group, heads, self._attn_splits, HEAD), device=dev, dtype=torch.float32)
+            self._mid_lse = torch.empty((group, heads, self._attn_splits), device=dev, dtype=torch.float32)
             hidden = policy.decoder[0].down.in_features if len(policy.decoder) else c.decoder
             self._ffn_buf = torch.empty((group, hidden), device=dev, dtype=torch.float32)
+            self._hn_buf = torch.empty((group, c.decoder), device=dev, dtype=torch.float32)
+            self._h2_buf = torch.empty((group, c.decoder), device=dev, dtype=torch.float32)
+            self._raw_buf = torch.empty((group, STOP + 1), device=dev, dtype=torch.float32)
+            self._lanes_h_buf = torch.empty((group, c.decoder * 2), device=dev, dtype=torch.float32)
+            self._logits_buf = torch.empty((group, 256), device=dev, dtype=torch.float32)
             self._delta_buf = torch.empty((group, 1), device=dev, dtype=torch.long)
             self._tick_buf = torch.empty((group, 1), device=dev, dtype=torch.long)
             self._now_buf = torch.empty((group, 1), device=dev, dtype=torch.float32)
@@ -125,6 +136,7 @@ class Sampler:
             self.params.chord_bias, self.params.hold_bias, self.params.temperature, self.params.min_p, self.params.density_bias
         ):
             self.graphs.clear()
+            self.graphs_multi.clear()
         self.params = params
         if isinstance(item_params, Sampling):
             self.p_rapid.fill_(item_params.rapid_cost)
@@ -138,28 +150,40 @@ class Sampler:
         self.p_articulation.copy_(torch.tensor([p.articulation for p in item_params], device=self.device).view(self.group, 1, 1))
 
     def _decode_step_cuda(self, h, i):
-        from .kernels_v7 import bf16w_linear, bf16w_swiglu, flash_decode, rope_kv_write
+        from .kernels_v7 import (bf16w_linear, bf16w_qkv_rope_kv_write, bf16w_swiglu,
+                                 flash_decode, rmsnorm, rope_kv_write)
         model = self.policy
         heads = model.config.decoder // HEAD
-        h2 = h.view(self.group, model.config.decoder).contiguous()
+        h2 = h.view(self.group, model.config.decoder)
+        if not h2.is_contiguous():
+            h2 = h2.contiguous()
+        prec = self._mat_prec
         for layer, cache in zip(model.decoder, self.cache.unbind()):
-            hn = layer.norm1(h2)
+            rmsnorm(h2, layer.norm1.weight, self._hn_buf)
             if self._bf16_decoder:
-                bf16w_linear(hn, layer.qkv.weight, self._qkv_buf)
+                bf16w_qkv_rope_kv_write(
+                    self._hn_buf, layer.qkv.weight, self._cos, self._sin,
+                    cache[0], cache[1], self._q_buf, i, heads, HEAD,
+                    precision=prec,
+                )
             else:
-                torch.matmul(hn, layer.qkv.weight.T, out=self._qkv_buf)
-            rope_kv_write(self._qkv_buf, self._cos, self._sin, cache[0], cache[1], self._q_buf, i, heads, HEAD)
-            flash_decode(self._q_buf, cache[0], cache[1], i, self._mid_o, self._mid_lse, self._attn_out)
+                torch.matmul(self._hn_buf, layer.qkv.weight.T, out=self._qkv_buf)
+                rope_kv_write(self._qkv_buf, self._cos, self._sin, cache[0], cache[1], self._q_buf, i, heads, HEAD)
+            flash_decode(
+                self._q_buf, cache[0], cache[1], i, self._mid_o, self._mid_lse, self._attn_out,
+                num_splits=self._attn_splits, block_t=self._attn_block_t,
+            )
             if self._bf16_decoder:
-                bf16w_linear(self._attn_out, layer.project.weight, h2, res=h2)
-                hn = layer.norm2(h2)
-                bf16w_swiglu(hn, layer.up.weight, self._ffn_buf)
-                bf16w_linear(self._ffn_buf, layer.down.weight, h2, res=h2)
+                bf16w_linear(self._attn_out, layer.project.weight, h2, res=h2, precision=prec)
+                rmsnorm(h2, layer.norm2.weight, self._hn_buf)
+                bf16w_swiglu(self._hn_buf, layer.up.weight, self._ffn_buf, precision=prec)
+                bf16w_linear(self._ffn_buf, layer.down.weight, h2, res=h2, precision=prec)
             else:
                 h2.add_(F.linear(self._attn_out, layer.project.weight))
-                gate, value = F.linear(layer.norm2(h2), layer.up.weight).chunk(2, dim=-1)
+                rmsnorm(h2, layer.norm2.weight, self._hn_buf)
+                gate, value = F.linear(self._hn_buf, layer.up.weight).chunk(2, dim=-1)
                 h2.add_(F.linear(F.silu(gate) * value, layer.down.weight))
-        return model.out_norm(h2)
+        return rmsnorm(h2, model.out_norm.weight, h2)
 
     def _step(self, limit):
         model = self.policy
@@ -167,14 +191,25 @@ class Sampler:
         prev = self.prev
         past = prev[..., 0]
         if self._use_triton and not self.record_replay and self.dynamic_params:
-            from .kernels_v7 import action_prep, history_prep, sample_delta, sample_token_advance
+            from .kernels_v7 import (action_prep, bf16w_linear, history_prep, rmsnorm,
+                                     sample_delta, sample_token_advance)
             history_prep(prev, self.down, self.ready, self.last, self.clock,
                          self.mem["detail"], self.mem["beat"],
                          model.phase.weight, model.gap.weight, model.action.weight,
                          self._ls_buf, self._sum_buf)
-            h2 = model.input_norm(self._sum_buf + model.previous(self._ls_buf))
-            h2 = self._decode_step_cuda(h2, i)
-            raw = model.jump(h2)
+            if self._bf16_heads:
+                # Keep input finger-state projections and final categorical logit heads at
+                # full FP32 (tf32x3) precision so hold/release boundaries stay sharp over
+                # long songs while the transformer stack runs fast TF32 Tensor Cores.
+                bf16w_linear(self._ls_buf, model.previous.weight, self._sum_buf,
+                             bias=model.previous.bias, res=self._sum_buf, precision="tf32x3")
+                h2 = rmsnorm(self._sum_buf, model.input_norm.weight, self._h2_buf)
+                h2 = self._decode_step_cuda(h2, i)
+                raw = bf16w_linear(h2, model.jump.weight, self._raw_buf, bias=model.jump.bias, precision="tf32x3")
+            else:
+                h2 = model.input_norm(self._sum_buf + model.previous(self._ls_buf))
+                h2 = self._decode_step_cuda(h2, i)
+                raw = model.jump(h2)
             sample_delta(raw, self.mem["row"], self.clock, prev, self.down, self.ready, self.last, self.end,
                          self.deadline, self.last_event, self.chain, self.stopped,
                          self.random, i, model.grammar.delta_bias, self.capacity, self.deadlines,
@@ -185,7 +220,18 @@ class Sampler:
                         self.mem["detail"], self.mem["beat"], self.recall, self.grid, self.mem["motif"],
                         model.phase.weight, model.gap.weight, model.action.weight, model.mirror,
                         self._ls_buf, self._rec_buf, self._sum_buf)
-            logits = model.lanes(self._sum_buf + model.now(self._ls_buf) + model.reuse(self._rec_buf))
+            if self._bf16_heads:
+                bf16w_linear(self._ls_buf, model.now.weight, self._sum_buf,
+                             bias=model.now.bias, res=self._sum_buf, precision="tf32x3")
+                bf16w_linear(self._rec_buf, model.reuse.weight, self._sum_buf,
+                             res=self._sum_buf, precision="tf32x3")
+                rmsnorm(self._sum_buf, model.lanes[0].weight, self._sum_buf)
+                bf16w_linear(self._sum_buf, model.lanes[1].weight, self._lanes_h_buf,
+                             bias=model.lanes[1].bias, silu=True, precision="tf32x3")
+                logits = bf16w_linear(self._lanes_h_buf, model.lanes[3].weight, self._logits_buf,
+                                      bias=model.lanes[3].bias, precision="tf32x3")
+            else:
+                logits = model.lanes(self._sum_buf + model.now(self._ls_buf) + model.reuse(self._rec_buf))
             sample_token_advance(logits, self._delta_buf, self._tick_buf, self._now_buf, self.clock, self.end,
                                  self.cap, self.capacity, self.deadlines,
                                  self.down, self.ready, self.last, self.prior, self.strike, self.chain, self.stopped,
@@ -265,7 +311,7 @@ class Sampler:
         self.stopped.logical_or_(delta == STOP)
         self.pos.add_(1)
 
-    def _compile(self, limit):
+    def _compile(self, limit, *, steps=1):
         graph = torch.cuda.CUDAGraph()
         original = (self.prev, self.down, self.ready, self.last, self.stopped, self.pos, self.grid, self.last_event,
                     self.strike, self.prior, self.chain)
@@ -278,8 +324,12 @@ class Sampler:
                 x.copy_(y)
         torch.cuda.current_stream().wait_stream(stream)
         with torch.cuda.graph(graph, stream=stream):
-            self._step(limit)
-        self.graphs[limit, self.editing] = graph
+            for _ in range(steps):
+                self._step(limit)
+        if steps == 1:
+            self.graphs[limit, self.editing] = graph
+        else:
+            self.graphs_multi[limit, self.editing, steps] = graph
 
     def _reserve(self, b, fixed, length):
         """Reserve chord slots and guarantee an open release tick before every anchored LN."""
@@ -333,9 +383,28 @@ class Sampler:
         pos = self.axis[:size]
         phase = tuple(a[:size] for a in self.phase)
         inputs = [prefix[k].expand(self.group, -1, -1) for k in ("prev", "down", "ready")]
-        h = self.policy.history_input(self.mem, *inputs, prefix["last"].expand(self.group, -1), self.clock)
-        for layer, cache in zip(self.policy.decoder, self.cache.unbind()):
-            h = layer(h, phase, causal=True, cache=cache[:, :, :, :size], position=pos)
+        mem_in = (dict(beat=self.mem["beat"].float(), detail=self.mem["detail"].float())
+                  if self.mem["beat"].dtype != torch.float32 else self.mem)
+        h = self.policy.history_input(mem_in, *inputs, prefix["last"].expand(self.group, -1), self.clock)
+        if self._use_triton and not self.record_replay and self.cache.dtype == torch.float16:
+            from .kernels_v7 import qkv_rope_split, swiglu_split
+            b, t, d = h.shape
+            heads = d // HEAD
+            cos16, sin16 = phase[0].half().contiguous(), phase[1].half().contiguous()
+            for layer, cache in zip(self.policy.decoder, self.cache.unbind()):
+                c = cache[:, :, :, :size]
+                x1 = layer.norm1(h).half()
+                qkv = F.linear(x1, layer.qkv.weight.half())
+                q, k, v = qkv_rope_split(qkv, cos16, sin16, heads, HEAD)
+                attn = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+                c[0].copy_(k)
+                c[1].copy_(v)
+                h = h + F.linear(attn.transpose(1, 2).reshape(b, t, d), layer.project.weight.half()).float()
+                up = F.linear(layer.norm2(h).half(), layer.up.weight.half())
+                h = h + F.linear(swiglu_split(up), layer.down.weight.half()).float()
+        else:
+            for layer, cache in zip(self.policy.decoder, self.cache.unbind()):
+                h = layer(h, phase, causal=True, cache=cache[:, :, :, :size], position=pos)
         self.pos.fill_(size)
         self.prev[..., 1:].copy_(prefix["last_action"])
         self.last.copy_(prefix["last_time"])
@@ -349,22 +418,43 @@ class Sampler:
         return size
 
     @torch.no_grad()
+    def load_mem_slice(self, b_grid, mem, start, stop, *, row_bias=None, articulation=None):
+        """Copy one conditioned sub-batch directly into preallocated sampler memory."""
+        l = mem["beat"].shape[1]
+        for key in ("beat", "detail", "motif"):
+            self.mem[key][start:stop, :mem[key].shape[1]].copy_(mem[key])
+        row = mem["row"] if row_bias is None else mem["row"] + row_bias
+        self.mem["row"][start:stop, :row.shape[1]].copy_(row)
+        if "articulation" in self.mem:
+            art = articulation if articulation is not None else mem["articulation"]
+            self.mem["articulation"][start:stop, :art.shape[1]].copy_(art)
+        length = l * TICKS
+        self.clock[start:stop, :length].copy_(predicted_clock(b_grid, mem["offset"]))
+        return l
+
+    @torch.no_grad()
     def sample(self, b, mem, seed, *, initial_ready=None, prefix=None, fixed=None,
-               item_params=None, rng_events=None):
+               item_params=None, rng_events=None, beats=None):
         """Return the sampled actions and their exact pre-action states for replay."""
         if self.policy.training:
             raise RuntimeError("Sampling requires eval mode")
-        n, l = mem["beat"].shape[:2]
-        if n not in (1, self.group) or l > self.max_beats:
-            raise ValueError(f"batch {(n,l)} outside sampler capacity {(self.group, self.max_beats)}")
         if item_params is not None:
             self._set_params(item_params)
-        for key, dst in self.mem.items():
-            src = mem[key]
-            dst[:, :src.shape[1]].copy_(src)
-        length = l*TICKS
-        clock = predicted_clock(b["grid"], mem["offset"])
-        self.clock[:, :length].copy_(clock)
+        if mem is not None:
+            n, l = mem["beat"].shape[:2]
+            if n not in (1, self.group) or l > self.max_beats:
+                raise ValueError(f"batch {(n,l)} outside sampler capacity {(self.group, self.max_beats)}")
+            for key, dst in self.mem.items():
+                src = mem[key]
+                dst[:, :src.shape[1]].copy_(src)
+            length = l*TICKS
+            clock = predicted_clock(b["grid"], mem["offset"])
+            self.clock[:, :length].copy_(clock)
+        else:
+            l = int(beats)
+            if l > self.max_beats:
+                raise ValueError(f"beats {l} outside sampler capacity {self.max_beats}")
+            length = l * TICKS
         self.recall[:, :l].copy_(b["recall"])
         self.grid[:, :length].copy_(b["known"].flatten(1).remainder(256))
         self.end.copy_(b["end"][:, None])
@@ -412,15 +502,30 @@ class Sampler:
                 self.random.copy_(tmp[:, :self.max_events])
         chunk = 16 if not self.record_replay else 64
         if self.compiled and self._use_triton:
-            if (0, self.editing) not in self.graphs:
-                self._compile(0)
-            graph = self.graphs[0, self.editing]
-            for start in range(offset, self.max_events, chunk):
-                stop = min(start + chunk, self.max_events)
-                for _ in range(start, stop):
-                    graph.replay()
-                if bool(self.stopped.all()):
-                    break
+            multi = 4 if (not self.record_replay and self.max_events - offset >= 4) else 1
+            if multi > 1:
+                if (0, self.editing, multi) not in self.graphs_multi:
+                    self._compile(0, steps=multi)
+                graph = self.graphs_multi[0, self.editing, multi]
+                for start in range(offset, self.max_events, chunk):
+                    rem = min(start + chunk, self.max_events) - start
+                    while rem >= multi:
+                        graph.replay()
+                        rem -= multi
+                    for _ in range(rem):
+                        self._step(0)
+                    if bool(self.stopped.all()):
+                        break
+            else:
+                if (0, self.editing) not in self.graphs:
+                    self._compile(0)
+                graph = self.graphs[0, self.editing]
+                for start in range(offset, self.max_events, chunk):
+                    stop = min(start + chunk, self.max_events)
+                    for _ in range(start, stop):
+                        graph.replay()
+                    if bool(self.stopped.all()):
+                        break
         else:
             for start in range(offset, self.max_events, chunk):
                 stop = min(start + chunk, self.max_events)

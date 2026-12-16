@@ -3,12 +3,10 @@ from __future__ import annotations
 
 from dataclasses import replace
 import numpy as np
-from scipy.ndimage import binary_closing, gaussian_filter1d
-from scipy.signal import find_peaks
 import torch
-
 from .events_v7 import nearest
 from .sample_v7 import events_from_rollout, repeat_batch
+from .signal_ops import binary_closing_1d, find_peaks_1d as find_peaks, gaussian_filter1d
 
 
 def speech_candidate(beat_prior, voice_share):
@@ -19,10 +17,29 @@ def speech_candidate(beat_prior, voice_share):
 @torch.inference_mode()
 def word_starts(mono, sr, device):
     """Recognize CTC word boundaries in overlapping windows with bounded memory."""
+    from pathlib import Path
     import soxr
+    import torchaudio
     from torchaudio.pipelines import WAV2VEC2_ASR_BASE_960H as bundle
 
-    net = bundle.get_model().eval().to(device)
+    target = torch.device(device)
+    hub_dir = Path(torch.hub.get_dir()) / "checkpoints"
+    ckpt_file = hub_dir / Path(bundle._path).name
+    if ckpt_file.is_file():
+        sd = torch.load(ckpt_file, map_location="cpu", weights_only=True, mmap=True)
+        rm = set(bundle._remove_aux_axis or ())
+        if rm:
+            keep = [i for i in range(sd["aux.weight"].shape[0]) if i not in rm]
+            sd["aux.weight"] = sd["aux.weight"][keep]
+            sd["aux.bias"] = sd["aux.bias"][keep]
+        from .init_v7 import skip_param_init
+        with skip_param_init():
+            net = torchaudio.models.wav2vec2_model(**bundle._params)
+        nb = target.type == "cuda"
+        net.load_state_dict({k: v.to(device=target, non_blocking=nb) for k, v in sd.items()}, assign=True)
+        net = net.to(device=target).eval().requires_grad_(False)
+    else:
+        net = bundle.get_model().eval().to(target)
     rate = bundle.sample_rate
     signal = torch.from_numpy(soxr.resample(mono, sr, rate))
     # One emission every 20 ms. Keep 32 seconds per chunk, with 1 s context.
@@ -31,7 +48,7 @@ def word_starts(mono, sr, device):
     for pos in range(0, len(signal), width):
         left = max(0, pos - overlap)
         right = min(len(signal), pos + width + overlap)
-        emission = net(signal[left:right][None].to(device))[0][0]
+        emission = net(signal[left:right][None].to(target))[0][0]
         offset = (pos - left) // stride
         ids.extend(emission[offset:offset + width // stride].argmax(-1).cpu().tolist())
     return boundaries(ids, bundle.get_labels().index("|"))
@@ -62,7 +79,7 @@ def landmarks(fast, words):
     if not len(words) or loud <= noise:
         return np.empty((0, 3))
     energy = (voice - noise) / (loud - noise)
-    mask = binary_closing(energy > .73, np.ones(6))
+    mask = binary_closing_1d(energy > .73, 6)
     windows = np.flatnonzero(np.diff(np.r_[False, mask, False])).reshape(-1, 2)
     peaks = find_peaks(energy, distance=11, prominence=.065, height=.79)[0]
     points = []
@@ -150,8 +167,51 @@ def voice_score(candidate, anchors, chord_weight, accent):
             - 4*m['imbalance'] - 2*m['single_hand_runs'] - 3*m['finger_chains'])
 
 
+def _voice_fast_metrics(notes, risk):
+    """Exact subset of metrics read by voice_score, avoiding full QSS/evidence scoring on rejected takes."""
+    if not notes:
+        return dict(illegal=0.0, close_rows=0.0, critic_mean=float(risk.mean()),
+                    imbalance=0.0, single_hand_runs=0.0, finger_chains=0.0)
+    a = np.asarray(notes, np.int32).reshape(-1, 3)
+    t, lanes, tail = a.T
+    press, groups = np.unique(t, return_inverse=True)
+    hold = tail > t
+    release = tail[hold]
+    n = len(t)
+    rows = len(press)
+    finger_chains = invalid = 0
+    for lane in range(4):
+        times = t[lanes == lane]
+        ends = tail[lanes == lane]
+        gaps = times[1:] - ends[:-1]
+        spacing = np.diff(times)
+        finger_chains += int(((times[2:] - times[:-2]) < 420).sum())
+        invalid += int((spacing <= 0).sum() + (gaps[ends[:-1] > 0] < 85).sum())
+    all_times = np.union1d(press, release)
+    close_rows = int((np.diff(all_times) < 24).sum())
+    mask = np.zeros(rows, np.int32)
+    np.bitwise_or.at(mask, groups, 1 << lanes)
+    hand = np.where(mask <= 3, 1, np.where((mask & 3) == 0, 2, 0))
+    runs = ((hand[:-3] & hand[1:-2] & hand[2:-1] & hand[3:]) != 0)
+    single_hand = int((runs & (press[3:] - press[:-3] < 650)).sum())
+    imbalance = abs((lanes < 2).sum() / n - .5)
+    return dict(
+        illegal=float(invalid),
+        close_rows=float(close_rows),
+        critic_mean=float(risk.mean()),
+        imbalance=float(imbalance),
+        single_hand_runs=float(single_hand),
+        finger_chains=float(finger_chains),
+    )
+
+
 @torch.inference_mode()
 def arrange_voice(engine, mode, *, candidates, rewrites, alternatives, seed, cap, controls, progress):
+    from types import SimpleNamespace
+    from .critic_v7 import audio_context_for_q
+    from .generate_v7 import Candidate
+    from .metrics_v7 import measure
+
     if progress:
         progress("Following the dialogue")
     events = engine.audio["speech"]
@@ -162,7 +222,13 @@ def arrange_voice(engine, mode, *, candidates, rewrites, alternatives, seed, cap
     style = dict(nps=len(events)/(engine.duration/1000), chords={"easy": 0., "auto": .13, "hard": .25}[mode],
                  holds=np.mean(events[:, 1] > 0))
     style.update(controls or {})
-    b, latent = engine._prepare_level(q, cap if cap is not None else (1 if easy else 2), style, False)
+    engine.q = float(q)
+    engine.cap = cap if cap is not None else (1 if easy else 2)
+    engine.controls = style
+    engine.comfort = False
+    engine._sampling_params = replace(engine.params, articulation=.35)
+    b, latent = engine._prompt(engine.q)
+    engine.context = audio_context_for_q(engine._base_context, engine.q)
     accent = .72 if mode == "hard" else .86
     timing, art, deadline = voice_guide(engine.grid, events, engine.device, accent)
     b = dict(b, deadline=deadline)
@@ -176,7 +242,9 @@ def arrange_voice(engine, mode, *, candidates, rewrites, alternatives, seed, cap
     sampler = engine._ensure_sampler(group, kv)
     batch, expanded = repeat_batch(b, group), repeat_batch(latent, group)
     rng = torch.Generator(device=engine.device).manual_seed(seed)
-    best = None
+    best_score = -np.inf
+    best_notes = None
+    best_risk = None
     for i in range(total // group):
         with engine._amp():
             styles = engine._styles(latent, rng, count=group)
@@ -184,11 +252,22 @@ def arrange_voice(engine, mode, *, candidates, rewrites, alternatives, seed, cap
         mem["row"] = .12 * mem["row"] + timing + 4.
         mem["articulation"] = art
         rollout = sampler.sample(b, mem, seed+i, item_params=params, rng_events=engine.max_events)
-        notes = [event.notes() for event in events_from_rollout(rollout)]
-        for candidate in engine._score(notes, rollout["truth"]):
-            candidate.score = voice_score(candidate, events, chord_weight, accent)
-            if np.isfinite(candidate.score) and (best is None or candidate.score > best.score):
-                best = candidate
-    if best is None:
+        notes_list = [event.notes() for event in events_from_rollout(rollout)]
+        with engine._amp():
+            defects = engine.critic(engine.context, rollout["truth"], engine.base["nbeat"]).sigmoid()
+        severity = defects.amax(-1).cpu().numpy()
+        for notes, risk in zip(notes_list, severity, strict=True):
+            cand = SimpleNamespace(notes=notes, metrics=_voice_fast_metrics(notes, risk))
+            sc = voice_score(cand, events, chord_weight, accent)
+            if np.isfinite(sc) and (best_notes is None or sc > best_score):
+                best_score = float(sc)
+                best_notes = notes
+                best_risk = risk
+    if best_notes is None:
         raise ValueError("No playable take followed the dialogue.")
+    metrics, starts, windows = measure(best_notes, engine.evidence, engine.grid, profile=True,
+                                       divisions=engine.divisions)
+    metrics["critic_mean"] = float(best_risk.mean())
+    metrics["critic_p95"] = float(np.percentile(best_risk, 95))
+    best = Candidate(best_notes, best_score, metrics, best_risk, windows, starts)
     return best, [dict(stage="speech", candidates=total, anchors=len(events), score=best.score)]

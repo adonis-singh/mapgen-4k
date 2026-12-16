@@ -10,14 +10,12 @@ from pathlib import Path
 import zipfile
 
 import numpy as np
-import yaml
-
-_YAML_DUMPER = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
 
 from .events_v7 import GAP, ROW_GAP
 from .rhythm import beat_coordinates, beat_to_time
 
 VALID_FORMATS = ("qp", "osz", "sm")
+_STORED_SUFFIXES = frozenset({".mp3", ".ogg", ".m4a", ".opus", ".aac", ".flac", ".jpg", ".jpeg", ".webp", ".png"})
 MODES = ("easy", "auto", "hard")
 OSU_MANIA_4K_X = (64, 192, 320, 448)
 SM_TICKS = 48
@@ -182,7 +180,9 @@ def format_qua(
         "SliderVelocities": [],
         "HitObjects": hit_objects,
     }
-    return yaml.dump(doc, Dumper=_YAML_DUMPER, sort_keys=False, allow_unicode=True)
+    import yaml
+    dumper = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
+    return yaml.dump(doc, Dumper=dumper, sort_keys=False, allow_unicode=True)
 
 
 def format_osu(
@@ -485,12 +485,15 @@ def write_mapset(
     audio_name = "audio" + audio_path.suffix.lower()
     outputs: dict[str, Path] = {}
 
+    audio_compress = zipfile.ZIP_STORED if audio_path.suffix.lower() in _STORED_SUFFIXES else zipfile.ZIP_DEFLATED
+
     if "qp" in formats:
         qp_path = out_dir / f"{base}.qp"
         with zipfile.ZipFile(qp_path, "w", zipfile.ZIP_DEFLATED) as z:
-            z.write(audio_path, audio_name)
+            z.write(audio_path, audio_name, compress_type=audio_compress)
             if qp_cover:
-                z.write(qp_cover, qp_cover.name)
+                cover_compress = zipfile.ZIP_STORED if qp_cover.suffix.lower() in _STORED_SUFFIXES else zipfile.ZIP_DEFLATED
+                z.write(qp_cover, qp_cover.name, compress_type=cover_compress)
             for diff in diffs:
                 qua_name = f"{base} [{safe_filename(diff.name, 'diff')}].qua"
                 z.writestr(qua_name, format_qua(audio_name, title, artist, diff, timing, creator,
@@ -500,7 +503,7 @@ def write_mapset(
     if "osz" in formats:
         osz_path = out_dir / f"{base}.osz"
         with zipfile.ZipFile(osz_path, "w", zipfile.ZIP_DEFLATED) as z:
-            z.write(audio_path, audio_name)
+            z.write(audio_path, audio_name, compress_type=audio_compress)
             for diff in diffs:
                 osu_name = f"{safe_artist} - {base} ({safe_filename(creator)}) [{safe_filename(diff.name, 'diff')}].osu"
                 z.writestr(osu_name, format_osu(audio_name, title, artist, diff, timing, creator))
@@ -510,7 +513,7 @@ def write_mapset(
         sm_zip = out_dir / f"{base} (StepMania 4K).zip"
         sm_text = format_sm(audio_name, title, artist, diffs, timing, creator)
         with zipfile.ZipFile(sm_zip, "w", zipfile.ZIP_DEFLATED) as z:
-            z.write(audio_path, f"{base}/{audio_name}")
+            z.write(audio_path, f"{base}/{audio_name}", compress_type=audio_compress)
             z.writestr(f"{base}/{base}.sm", sm_text)
         outputs["sm"] = sm_zip
 

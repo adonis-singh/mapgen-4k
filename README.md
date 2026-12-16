@@ -8,7 +8,11 @@ Turn a song into a four-key chart for Quaver, osu!mania or StepMania. You can pl
 
 Press **Enter** to start and **A S K L** to play. To try your own song, open **Make map**, upload audio or paste a YouTube link, then leave **Auto** selected or choose **Easy**, **Hard** or **Custom**. Choose **Output** to save the charts in your library or download a pack.
 
+On the [hosted player](https://playmapgen.pages.dev), select a generated chart and choose **Share → Create link**. The link includes the recording and all difficulties. It expires after seven days. Only share audio you have permission to distribute.
+
 ## Generate charts locally
+
+Already have `mapgen.pt`? Keep it. The faster generator ships in mapgen 0.8.2. The same seed can produce a different pattern after this update.
 
 You'll need Linux, an NVIDIA GPU, FFmpeg, a C++17 compiler and [uv](https://docs.astral.sh/uv/). We tested the generator on an RTX 3060 with 12 GB of VRAM and an RTX 5090.
 
